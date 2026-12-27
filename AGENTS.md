@@ -18,6 +18,7 @@ Rule numbers such as G2 refer to the [shared rules for Blood projects](https://g
 - Do not publish releases, create accounts or spend money (G3).
 - Stay within your task, and ask before changing anything outside it (G8).
 - Stop and report after three failed attempts at the same problem (G7), or when the task's time or cost limit is reached (G9).
+- Report problems as rules R6 to R11 describe: the owner approves every issue text, and security problems stay private.
 
 ## Traps
 
