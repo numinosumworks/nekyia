@@ -4,6 +4,11 @@ Nekyia is planned and has no approved design. **Do not write product code yet.**
 
 Rule numbers such as G2 refer to the [shared rules for Blood projects](https://github.com/numinosumworks/.github/blob/main/blood/rules.md). Exceptions are in [RULES.md](RULES.md).
 
+## Decisions
+
+- Read [docs/adr/](docs/adr/README.md) before you change something it covers.
+- Propose a new ADR in your pull request when a choice is hard to undo or affects other parts. Only the owner accepts one.
+
 ## Limits
 
 - Work on a branch and open a pull request. Never commit to `main` (G2).

@@ -36,6 +36,7 @@ The design has to answer these first:
 
 | Document | What it holds |
 |---|---|
+| [Decisions](docs/adr/README.md) | Important choices and why they were made |
 | [Rules](RULES.md) | The rules this project follows, and its exceptions |
 | [AGENTS.md](AGENTS.md) | Instructions for agents working on this project |
 
