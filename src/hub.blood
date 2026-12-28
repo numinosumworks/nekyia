@@ -16,7 +16,10 @@ pub shareable service Hub {
     /// Uses new routes from the next request on.
     fn use_table(table: Table, boundary: Vec<Allowed>);
     fn doors() -> Vec<Door>;
-    fn set_shut(shut: Vec<ShutDoor>);
+    /// Says that the traffic has looked at the doors in `handled`, and which stayed shut.
+    fn set_shut(handled: Vec<Door>, shut: Vec<ShutDoor>);
+    /// Whether the traffic has opened and closed the doors for the newest routes.
+    fn is_settled() -> bool;
     fn shut() -> Vec<ShutDoor>;
     fn faults() -> Vec<FaultRecord>;
     /// The addresses that did not take the last connection.
@@ -36,6 +39,8 @@ pub struct HubState {
     silent: Vec<str> = [],
     faults: Vec<FaultRecord> = [],
     shut: Vec<ShutDoor> = [],
+    /// The doors the traffic looked at last, or `.None` before it runs.
+    handled: Option<Vec<Door>> = .None,
     turn: u64 = 0,
     /// Until it is known, no encryption is opened.
     public: Option<bool> = .None,
@@ -76,7 +81,13 @@ pub layer Hub.Live: Gate, Hub needs { std.sys.Clock, std.sys.Random } {
     }
 
     fn doors() -> Vec<Door> { Shared.with_mutex<HubState, Vec<Door>>(state) { mut s => wanted_doors(s.table, s.boundary) } }
-    fn set_shut(shut: Vec<ShutDoor>) { Shared.with_mutex<HubState, ()>(state) { mut s => s.shut = shut.clone() } }
+    fn set_shut(handled: Vec<Door>, shut: Vec<ShutDoor>) {
+        Shared.with_mutex<HubState, ()>(state) { mut s =>
+            s.handled = .Some(handled.clone())
+            s.shut = shut.clone()
+        }
+    }
+    fn is_settled() -> bool { Shared.with_mutex<HubState, bool>(state) { mut s => is_settled_now(s) } }
     fn shut() -> Vec<ShutDoor> { Shared.with_mutex<HubState, Vec<ShutDoor>>(state) { mut s => s.shut.clone() } }
     fn faults() -> Vec<FaultRecord> { Shared.with_mutex<HubState, Vec<FaultRecord>>(state) { mut s => s.faults.clone() } }
     fn silent() -> Vec<str> { Shared.with_mutex<HubState, Vec<str>>(state) { mut s => s.silent.clone() } }
@@ -99,6 +110,11 @@ pub layer Hub.Live: Gate, Hub needs { std.sys.Clock, std.sys.Random } {
             news
         }
     }
+}
+
+priv fn is_settled_now(s: HubState) -> bool {
+    let .Some(handled) = s.handled else { return true }
+    handled == wanted_doors(s.table, s.boundary)
 }
 
 priv fn free_hub(move state: Shared<Mutex<HubState>>) { Shared.release_mutex<HubState>(move state) }

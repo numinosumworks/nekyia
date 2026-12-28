@@ -109,7 +109,8 @@ priv fn carry(listen: Vec<str>, patience: Patience, stopping: std.sync.WaitFlag,
 /// Opens the doors that are wanted, and closes the others.
 priv fn set_doors(mut poll: std.sys.Poller, mut doors: Vec<OpenDoor>, listen: Vec<str>) needs { Hub, std.sys.Net, std.sys.Poll } {
     let wanted: Vec<Door> = []
-    for d in Hub.doors() {
+    let asked = Hub.doors()
+    for d in asked {
         if d.address.len() > 0 { wanted.push(d.clone()) } else { for a in listen { wanted.push(Door { address: a.clone(), ..d.clone() }) } }
     }
     for i in 0..doors.len_linear() { if doors[i].fd.is_some() && !wanted.contains(doors[i].door) { shut_door(mut poll, mut doors[i]) } }
@@ -123,7 +124,7 @@ priv fn set_doors(mut poll: std.sys.Poller, mut doors: Vec<OpenDoor>, listen: Ve
             std.Malformed { .. } => shut.push(ShutDoor { door: w.clone(), in_use: false }),
         }
     }
-    Hub.set_shut(shut)
+    Hub.set_shut(asked, shut)
 }
 
 priv fn open_door(mut poll: std.sys.Poller, mut doors: Vec<OpenDoor>, door: Door) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, std.Malformed } {

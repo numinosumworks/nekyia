@@ -32,3 +32,14 @@ test "no route and outside the boundary are different faults, with one status fo
         assert fault.status == 404 && fault.code == code
     }
 }
+
+test "new doors count only after the traffic has looked at them" {
+    let s = HubState { table: one_route([]) }
+    assert is_settled_now(s)
+    s.handled = .Some([])
+    assert is_settled_now(s)
+    s.boundary = [Allowed { host: "*.example", port: 80, protocol: .Http }]
+    assert !is_settled_now(s)
+    s.handled = .Some(wanted_doors(s.table, s.boundary))
+    assert is_settled_now(s)
+}

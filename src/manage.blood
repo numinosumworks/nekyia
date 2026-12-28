@@ -80,14 +80,14 @@ fn answer_call(place: Place, state: Shared<Mutex<ManageState>>, who: Caller, cal
     }
 }
 
-fn switch_name(place: Place, state: Shared<Mutex<ManageState>>, who: Caller, call: ToolCall) -> str needs { Keeper, Log, std.sys.Fs, std.sys.Clock } {
+fn switch_name(place: Place, state: Shared<Mutex<ManageState>>, who: Caller, call: ToolCall) -> str needs { Keeper, Hub, Log, std.sys.Fs, std.sys.Clock } {
     let args = read_args<NameArgs>(call) ?? NameArgs { name: "" }
     if !is_host_name(args.name) { return wrong_call("${call.tool} takes a name in lower case, such as photos.home.example or *.home.example") }
     let command = "${call.tool} ${shell_word(args.name)}"
     if call.tool == "allow" { change(place, state, who, call.confirm, command) { => try plan_allow(place, args.name) } } else { change(place, state, who, call.confirm, command) { => try plan_disallow(place, args.name) } }
 }
 
-fn switch_https(place: Place, state: Shared<Mutex<ManageState>>, who: Caller, call: ToolCall, certificates: Vec<CertificateInfo>) -> str needs { Keeper, Log, std.sys.Fs, std.sys.Clock } {
+fn switch_https(place: Place, state: Shared<Mutex<ManageState>>, who: Caller, call: ToolCall, certificates: Vec<CertificateInfo>) -> str needs { Keeper, Hub, Log, std.sys.Fs, std.sys.Clock } {
     let args = read_args<HttpsArgs>(call) catch { std.json.Bad { .. } => return wrong_call("https takes on, which is true or false") }
     let command: str = if args.on { "https on" } else { "https off" }
     change(place, state, who, call.confirm, command) { => try plan_https(place, args.on, certificates) }
@@ -189,9 +189,19 @@ fn is_owners(action: str) -> bool { action == RESUME || action == LIMIT || actio
 
 /// The only way to change something. It holds one lock from working out the effects until the result
 /// is logged. `command` is what was asked, without `--confirm`.
-fn change(place: Place, state: Shared<Mutex<ManageState>>, who: Caller, confirm: str, command: str, plan: || -> Result<Plan, Refused>) -> str needs { Keeper, Log, std.sys.Fs, std.sys.Clock } {
-    Shared.with_mutex<ManageState, str>(state) { mut s =>
+fn change(place: Place, state: Shared<Mutex<ManageState>>, who: Caller, confirm: str, command: str, plan: || -> Result<Plan, Refused>) -> str needs { Keeper, Hub, Log, std.sys.Fs, std.sys.Clock } {
+    let answer = Shared.with_mutex<ManageState, str>(state) { mut s =>
         try { change_locked(place, mut s, who, confirm, command, plan)? } catch { Refused { code, cause, until, next } => refused(Refused { code, cause, until, next }) }
+    }
+    wait_for_doors()
+    answer
+}
+
+/// A change is done when visitors can use it. The traffic opens a new port within half a second.
+priv fn wait_for_doors() needs { Hub, std.sys.Clock } {
+    for _ in 0..100 {
+        if Hub.is_settled() { return }
+        std.sys.Clock.sleep(std.time.millis(20))
     }
 }
 
