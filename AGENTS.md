@@ -1,6 +1,6 @@
 # Instructions for agents
 
-Nekyia is a gateway for homelabs, written in Blood. The owner approved [the design](docs/design.md), and there is no code yet. **Do not write product code before the owner approves a build plan,** and do not start the throwaway test before the owner says so.
+Nekyia is a gateway for homelabs, written in Blood. The owner approved [the design](docs/design.md), and [the assignment](docs/plans/first-version.md) for building the first version. The assignment says what is already decided, what you may do without asking, and what you never do. If `docs/plans/progress.md` exists, read it first and continue from there.
 
 Rule numbers such as G2 refer to the [shared rules for Blood projects](https://github.com/numinosumworks/.github/blob/main/blood/rules.md). Exceptions are in [RULES.md](RULES.md).
 
