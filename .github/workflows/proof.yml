@@ -1,0 +1,49 @@
+name: proof
+
+on:
+  pull_request:
+    paths: [proof/**, .github/workflows/proof.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  proof:
+    name: proof (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            sha256: 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            sha256: 5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Blood
+        env:
+          BLOOD_VERSION: 0.0.26
+          ARCH: ${{ matrix.arch }}
+          SHA256: ${{ matrix.sha256 }}
+        run: |
+          archive="$RUNNER_TEMP/blood.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/blood-$BLOOD_VERSION-linux-$ARCH.tar.gz"
+          echo "$SHA256  $archive" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/blood"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - name: Show versions
+        run: |
+          uname -m
+          blood --version
+          clang --version
+      - name: Build
+        run: cd proof && blood build proof.main -o ../target/proof
+      - name: Pass 10 GB in both directions, and hold a WebSocket for ten minutes
+        run: python3 proof/run.py target/proof 10 600
