@@ -45,7 +45,12 @@ pub struct Gateway { meta: Meta, class: str, addresses: Vec<str> = [], listeners
 @derive(std.Eq)
 pub struct Parent { ref: Ref, section: str = "", port: Option<u16> = .None }
 
-pub struct Header { name: str, value: str }
+pub struct Header {
+    name: str,
+    value: str,
+    /// The value of a service that sends something else than UTF-8, to pass it on as it is.
+    raw: Vec<u8> = [],
+}
 
 pub struct Match {
     exact: bool = false,

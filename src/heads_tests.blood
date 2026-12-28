@@ -72,8 +72,13 @@ test "the name in the address must be the name in Host" {
     }
 }
 
+test "a full name with one dot at the end is the same name" {
+    // The first version of this test wanted it refused. The review showed that such a name is valid.
+    assert host_of("a.b.") == .Some("a.b") && host_of("a.b.:81") == .Some("a.b")
+}
+
 test "a request needs one good Host" {
-    for host in ["", "a b", "a,b", "a/b", "a@b", "a:b", "a:", "a:99999", "[::1", "a..b", ".a", "a.b.", "a\\b", "*.b"] { assert refusal("GET / HTTP/1.1\r\nHost: $host\r\n\r\n") == 400 }
+    for host in ["", "a b", "a,b", "a/b", "a@b", "a:b", "a:", "a:99999", "[::1", "a..b", ".a", "a.b..", ".", "a\\b", "*.b"] { assert refusal("GET / HTTP/1.1\r\nHost: $host\r\n\r\n") == 400 }
     assert refusal("GET / HTTP/1.1\r\n\r\n") == 400
     assert refusal("GET / HTTP/1.0\r\n\r\n") == 400
     assert refusal("GET / HTTP/1.1\r\nHost: [::1]:80\r\n\r\n") == 0

@@ -176,6 +176,7 @@ priv fn watch_files() needs { Keeper, Certificates, Hub, Log, std.sys.Fs, std.sy
 /// Looks for new certificates and new addresses of this server.
 priv fn look_at_server() needs { Certificates, Hub, Log, std.sys.Fs, std.sys.Clock } {
     Certificates.refresh_certificates()
+    Hub.set_own(local_addresses(std.sys.Fs.read_text("/proc/net/fib_trie") ?? ""))
     let public = on_the_internet()
     if Hub.set_public(public) && public { log_event(Event { event: "HTTPS is off", about: "this server", code: "HTTPS_NOT_SAFE", cause: "This server has a public address, and the encryption is not audited" }) }
 }

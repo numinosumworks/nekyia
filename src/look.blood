@@ -73,7 +73,7 @@ fn status_answer(place: Place, call: ToolCall, left: Option<u64>) -> str needs {
         routes_not_served: not_served(k.table).len(),
         ports: Hub.doors().map { d => DoorReport { port: d.port, protocol: if d.sealed { "encrypted" } else { "http" }, open: !shut.any({ s => s.door.port == d.port }), address: d.address.clone() } },
         boundary: k.boundary.map { a => AllowedReport { name: if a.host == "" { "*" } else { a.host.clone() }, port: a.port, traffic: match a.protocol { .Http => "http", .Https => "https, opened by Nekyia", .Tls => "encrypted, passed on unopened" } } },
-        certificates: Certificates.certificates().map { c => CertificateReport { path: c.path.clone(), names: c.names.clone(), expires: std.time.format_rfc3339(std.time.Timestamp { ns: c.not_after * 1_000_000_000 }), days_left: (c.not_after - now) / 86400 } },
+        certificates: Certificates.certificates().map { c => CertificateReport { path: c.path.clone(), names: c.names.clone(), expires: date_text(c.not_after), days_left: (c.not_after - now) / 86400 } },
         cluster: if read_access(data).is_none() { "" } else if k.cluster_fault == "" { "connected" } else { "unreachable" },
         paused: read_pause(data).map { move p => PausedReport { since: p.time.clone(), by: p.user.clone(), next: [ask_to_lift()] } },
         changes_left: left,
@@ -82,6 +82,9 @@ fn status_answer(place: Place, call: ToolCall, left: Option<u64>) -> str needs {
         more_faults: if faults.len() > SHOWN_FAULTS { faults.len() - SHOWN_FAULTS } else { 0 },
     })
 }
+
+/// Seconds as a date. The clock ends in the year 2262, and some certificates do not.
+fn date_text(seconds: i64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: std.num.clamp(seconds, 0, 9_223_372_036) * 1_000_000_000 }) }
 
 fn served_ids(t: Table) -> Vec<Id> {
     let found: Vec<Id> = []
@@ -243,7 +246,7 @@ fn routes_answer(place: Place, call: ToolCall) -> str needs { Keeper } {
         let places: Vec<str> = []
         for e in k.table.entries {
             if e.id != v.route || (e.protocol == .Tls) != v.tls || k.table.served[e.served].source != v.source { continue }
-            let text = "${entry_place(e)} goes to ${served_to(k.table.served[e.served])}"
+            let text = shorten("${entry_place(e)} goes to ${served_to(k.table.served[e.served])}", SHOWN_LENGTH)
             if !places.contains(text) { places.push(text) }
         }
         let report = RouteReport { route: "${v.route.space}/${v.route.name}", from: if v.source == .Cluster { "cluster" } else if made.contains(v.route) { "nekyia" } else { "file" }, served: !places.is_empty(), places, more_places: 0, why_not: if v.accepted == "Accepted" { "" } else if v.accepted == "OutsideBoundary" { "The owner has not allowed ${std.text.join(v.outside, ", ")}" } else { refusal_text(v) } }
@@ -254,7 +257,13 @@ fn routes_answer(place: Place, call: ToolCall) -> str needs { Keeper } {
         }
         found.push(report)
     }
-    let shown = std.num.min(found.len(), args.limit)
+    let shown: u64 = 0
+    let size: u64 = 0
+    while shown < std.num.min(found.len(), args.limit) {
+        for p in found[shown].places { size += p.len() }
+        if size > MAX_TOOL_ANSWER / 4 && shown > 0 { break }
+        shown += 1
+    }
     std.json.encode(RouteList { v: 1, ok: true, routes: found.slice(0, shown), more: found.len() - shown })
 }
 

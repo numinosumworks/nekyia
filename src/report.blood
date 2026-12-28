@@ -64,7 +64,7 @@ const COLLECTED: u64 = 200
 fn is_known_event(text: str) -> bool {
     match text {
         "start" | "stop" | "traffic stopped" | "HTTPS is off" | "routes not saved" | "route file not used" | "route file repaired"
-        | "boundary not used" | "route served" | "route not served" | "certificate used" | "certificate not used" | "port not open" | "port open" | "cluster reachable" | "cluster not read" => true,
+        | "boundary not used" | "route served" | "route not served" | "certificate used" | "certificate removed" | "certificate not used" | "port not open" | "port open" | "cluster reachable" | "cluster not read" => true,
         _ => false,
     }
 }

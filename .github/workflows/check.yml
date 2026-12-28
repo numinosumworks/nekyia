@@ -47,5 +47,11 @@ jobs:
       - run: tools/check.sh
       - name: Let an agent try to get more than it may, with the owner beside it
         run: python3 tools/agent-test.py target/nekyia --sudo
+      - name: Try to break the traffic, as in the first review
+        run: python3 tools/review-traffic.py target/nekyia
+      - name: Try to get around the agent interface, as in the second review
+        run: python3 tools/review-agent.py target/nekyia
+      - name: Follow a cluster that a test plays, also when it breaks
+        run: python3 tools/fake-cluster-test.py target/nekyia
       - name: Show program size
         run: wc -c target/nekyia

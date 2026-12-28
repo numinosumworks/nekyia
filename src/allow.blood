@@ -46,7 +46,7 @@ fn boundary_text(id: Id, listeners: Vec<Listener>) -> str {
 
 fn new_listener(protocol: Protocol, host: str, port: u16) -> Listener {
     let kind: str = match protocol { .Http => "http", .Https => "https", .Tls => "tls" }
-    Listener { name: "$kind-${slug(host)}", host: host.clone(), port, protocol: .Some(protocol), passthrough: protocol == .Tls, from: .All }
+    Listener { name: "$kind-${slug(host, "")}", host: host.clone(), port, protocol: .Some(protocol), passthrough: protocol == .Tls, from: .All }
 }
 
 fn add_listener(mut all: Vec<Listener>, move l: Listener) {

@@ -26,7 +26,11 @@ pub struct Loaded { world: World, files: Vec<UsedFile>, faults: Vec<FileFault> }
 @derive(std.Json)
 priv struct SavedFiles { v: u64, sum: str, files: Vec<UsedFile> }
 
-/// Reads every route file. For a damaged one, the version in `used` stays.
+/// A route file as it is on the disk now.
+priv struct FoundFile { path: str, text: Result<str, Damaged>, before: Option<str> }
+
+/// Reads every route file. For a damaged one, the version in `used` stays. Files that are in use go
+/// first, and of these the ones that did not change, so that no other file can push them out.
 priv fn load_files(folders: Folders, used: Vec<UsedFile>) -> Loaded needs { std.sys.Fs } {
     let loaded = Loaded { world: World { source: .Files }, files: [], faults: [] }
     let paths: Vec<str> = []
@@ -44,12 +48,29 @@ priv fn load_files(folders: Folders, used: Vec<UsedFile>) -> Loaded needs { std.
         names.sort()
         paths.append_move(move names)
     }
-    for path in paths {
-        let before = used.get_cloned(used.find_index({ u => u.path == path }) ?? std.u64.MAX)
-        let fault = try { read_route_file(mut loaded, path)?; continue } catch { Damaged { at, why } => FileFault { path: path.clone(), at: at.clone(), why: why.clone(), kept: false } }
-        if before is .Some(old) && (try add_file(mut loaded, path, old.text)).is_ok() { fault.kept = true }
+    let same: Vec<FoundFile> = []
+    let changed: Vec<FoundFile> = []
+    for u in used {
+        if !paths.contains(u.path) { continue }
+        paths.retain { p => p != u.path }
+        let one = FoundFile { path: u.path.clone(), text: try read_route_file(u.path), before: .Some(u.text.clone()) }
+        if one.text == .Ok(u.text.clone()) { same.push(one) } else { changed.push(one) }
+    }
+    for path in paths { changed.push(FoundFile { path: path.clone(), text: try read_route_file(path), before: .None }) }
+    same.append_move(changed)
+    for f in same {
+        let fault = try {
+            add_file(mut loaded, f.path, f.text.clone()?)?
+            continue
+        } catch { Damaged { at, why } => FileFault { path: f.path.clone(), at: at.clone(), why: why.clone(), kept: false } }
+        if f.before is .Some(old) && (try add_file(mut loaded, f.path, old)).is_ok() { fault.kept = true }
         loaded.faults.push(fault)
     }
+    // The order stays, so that only a real difference counts as one.
+    let files: Vec<UsedFile> = []
+    for u in used { for f in loaded.files { if f.path == u.path { files.push(f.clone()) } } }
+    for f in loaded.files { if !used.any({ u => u.path == f.path }) { files.push(f.clone()) } }
+    loaded.files = files
     loaded
 }
 
@@ -62,12 +83,11 @@ priv fn load_used(used: Vec<UsedFile>) -> Loaded {
     loaded
 }
 
-priv fn read_route_file(mut loaded: Loaded, path: str) needs { std.sys.Fs } fails { Damaged } {
-    let text = try { read_small(path)? } catch {
+priv fn read_route_file(path: str) -> str needs { std.sys.Fs } fails { Damaged } {
+    try { read_small(path)? } catch {
         std.sys.IoError { .. } => fail Damaged { at: "", why: "the file cannot be read" },
         std.Malformed { .. } => fail Damaged { at: "", why: "the file is not text, or larger than 1 MB" },
     }
-    add_file(mut loaded, path, text)?
 }
 
 priv fn read_small(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
@@ -80,6 +100,8 @@ priv fn add_file(mut loaded: Loaded, path: str, text: str) fails { Damaged } {
     let world = World { source: .Files }
     read_objects(mut world, text)?
     if world.gateways.len() > 0 || world.classes.len() > 0 { fail Damaged { at: "", why: "only the owner sets the boundary, with sudo nekyia allow, so a Gateway may not be in a route file" } }
+    // A program that writes the file, or a power failure, can leave it empty for a moment.
+    if world.routes.is_empty() && world.services.is_empty() && world.slices.is_empty() && world.grants.is_empty() && world.spaces.is_empty() { fail Damaged { at: "", why: "it holds no routes or services. To take its routes away, remove the file" } }
     let both = loaded.world.clone()
     both.routes.append_cloned(world.routes)
     both.services.append_cloned(world.services)

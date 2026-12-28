@@ -109,7 +109,7 @@ priv fn parse_request(text: [u8]) -> Request fails { Unclear } {
     for i in 0..target.len() { if target[i] <= ' ' || target[i] > '~' || target[i] == '#' { fail unclear("its address holds characters that are not allowed") } }
     if method == "CONNECT" { fail Unclear { status: 501, why: "Nekyia does not open connections for others" } }
 
-    let carried = read_headers(text[first + 2..])?
+    let carried = read_headers(text[first + 2..], false)?
     if carried.hosts.len() != 1 { fail unclear("it does not have exactly one Host") }
     let host_text = carried.hosts[0].clone()
     let .Some(host) = host_of(host_text) else { fail unclear("its Host is not valid") }
@@ -175,7 +175,7 @@ priv fn next_space(line: [u8], from: u64) -> u64 {
 }
 
 /// Reads the lines after the first one, and takes out the headers that only concern this connection.
-priv fn read_headers(text: [u8]) -> Carried fails { Unclear } {
+priv fn read_headers(text: [u8], is_answer: bool) -> Carried fails { Unclear } {
     let c = Carried { headers: [], hosts: [], lengths: [], codings: [], words: [], upgrade: "" }
     let at: u64 = 0
     while at < text.len() {
@@ -189,8 +189,10 @@ priv fn read_headers(text: [u8]) -> Carried fails { Unclear } {
         // Looks at all of it, because cutting off spaces also cuts off some control characters.
         if !is_plain(line[colon + 1..]) { fail unclear("a header holds characters that are not allowed") }
         let name = lossy(line[..colon])
-        // Text that is not UTF-8 would change on the way.
-        let .Some(text_value) = (try std.text.from_utf8_slice(value)).ok() else { fail unclear("a header is not UTF-8") }
+        let read = (try std.text.from_utf8_slice(value)).ok()
+        if read.is_none() && !is_answer { fail unclear("a header is not UTF-8") }
+        let raw: Vec<u8> = if read.is_none() { value.to_vec() } else { [] }
+        let text_value = read ?? lossy(value)
         match std.text.lower(name) {
             "host" => c.hosts.push(text_value),
             "content-length" => c.lengths.push(text_value),
@@ -198,7 +200,7 @@ priv fn read_headers(text: [u8]) -> Carried fails { Unclear } {
             "connection" => for word in text_value.split(",") { c.words.push(std.text.lower(word.trim())) },
             "upgrade" => c.upgrade = text_value,
             "keep-alive" | "proxy-connection" | "te" | "trailer" | "http2-settings" => {}
-            _ => c.headers.push(Header { name, value: text_value }),
+            _ => c.headers.push(Header { name, value: text_value, raw }),
         }
     }
     let words = c.words.clone()
@@ -210,23 +212,29 @@ priv fn read_headers(text: [u8]) -> Carried fails { Unclear } {
 /// on a home network may hold `_`.
 priv fn host_of(text: str) -> Option<str> {
     let end = text.len()
+    // Outside ASCII, some letters become others in lower case.
+    for b in std.bytes.of_str(text) { if b > 127 { return .None } }
     if text.starts_with("[") {
         end = (text.find("]") catch { NotFound { .. } => return .None }) + 1
         let _ = std.sys.Ipv6Addr.parse(text[1..end - 1]) catch { std.Malformed { .. } => return .None }
     } else {
         end = text.find(":") ?? text.len()
-        if text.starts_with("*") || !is_host_name(std.text.lower(text[..end]).replace("_", "-")) { return .None }
+        if text.starts_with("*") || !is_host_name(without_dot(std.text.lower(text[..end])).replace("_", "-")) { return .None }
     }
     if end < text.len() {
         let port = whole_number(text[end + 1..]) ?? 0
         if text.byte(end) != ':' || port == 0 || port > 65535 { return .None }
     }
-    .Some(std.text.lower(text[..end]))
+    .Some(without_dot(std.text.lower(text[..end])))
 }
+
+/// A full name may end with one dot.
+priv fn without_dot(host: str) -> str { if host.ends_with(".") { host[..host.len() - 1].clone() } else { host.clone() } }
 
 /// Headers that say who the visitor is. Services trust them, so only Nekyia may send them.
 priv fn says_who(name: str) -> bool {
-    let low = std.text.lower(name)
+    // Many services take `_` and `-` for the same.
+    let low = std.text.lower(name).replace("_", "-")
     low.starts_with("x-forwarded-") || low == "forwarded" || low == "x-real-ip"
 }
 
@@ -243,7 +251,11 @@ priv fn change_headers(mut headers: Vec<Header>, changes: Vec<HeaderChange>) {
 }
 
 priv fn write_headers(mut out: std.bytes.Bytes, headers: Vec<Header>) {
-    for h in headers { out.push_str("${h.name}: ${h.value}\r\n") }
+    for h in headers {
+        out.push_str("${h.name}: ")
+        if h.raw.is_empty() { out.push_str(h.value) } else { out.push_bytes(h.raw) }
+        out.push_str("\r\n")
+    }
 }
 
 /// Writes the request for the service, from what was understood.
@@ -277,7 +289,7 @@ priv fn parse_answer(text: [u8], method: str) -> Answer fails { Unclear } {
     if line.len() < 12 || !(line.starts_with("HTTP/1.1 ") || line.starts_with("HTTP/1.0 ")) || line.len() > 12 && line.byte(12) != ' ' { fail unclear("") }
     let status = whole_number(line[9..12]) ?? 0
     if status < 100 || !is_plain(line) { fail unclear("") }
-    let c = read_headers(text[first + 2..])?
+    let c = read_headers(text[first + 2..], true)?
     for l in c.lengths { if l != c.lengths[0] { fail unclear("") } }
     let length = if c.codings.is_empty() && c.lengths.len() > 0 { c.lengths[0].clone() } else { "" }
     let n = if length.len() > 0 { whole_number(length) ?? std.u64.MAX } else { 0 }

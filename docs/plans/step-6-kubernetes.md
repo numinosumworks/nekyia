@@ -20,7 +20,7 @@
 
 - Blood's TLS client answers a `CertificateRequest` with an empty certificate, and the Kubernetes API server sends one (`pkg/tls/handshake/client.blood`).
 - `parents` in a route's status is one list for all programs, so it is written together with the `resourceVersion` that was read. The cluster then refuses the write when somebody else was faster.
-- k3s 1.37 installs Traefik as two charts, `traefik` and `traefik-crd`. To check on a real k3s: whether turning it off also removes the Gateway API from the cluster, and with it every route.
+- On k3s 1.37.4, tried in a container: the Gateway API 1.7 comes as a chart of its own, `gateway-api-crd`, marked to be kept. The file `nekyia.yaml` with `disable+: [traefik]` and a restart removes Traefik within seconds, and the Gateway API and a route that was there stay. So Nekyia ships no copy of the Gateway API, and `connect` refuses a cluster without it.
 
 ## Tasks
 

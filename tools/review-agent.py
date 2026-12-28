@@ -364,6 +364,10 @@ def large():
     try:
         for i in range(20):
             answer = n.confirmed("expose", name=f"l{i}.home.example", to=f"127.0.0.1:{SERVICE}", path="/" + "a" * 60000)
+        # The longest paths that are allowed.
+        for i in range(20):
+            answer = n.confirmed("expose", name=f"m{i}.home.example", to=f"127.0.0.1:{SERVICE}", path="/" + "a" * 999)
+        check("a path of 1000 characters is possible", answer.get("changed"), answer)
         code, text = n.command("routes")
         check("routes answers after an agent made twenty long paths", code == 0, (answer.get("code"), text[:300]))
         code, text = n.command("status")

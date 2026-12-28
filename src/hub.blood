@@ -20,6 +20,8 @@ pub shareable service Hub {
     fn set_shut(handled: Vec<Door>, shut: Vec<ShutDoor>);
     /// Whether the traffic has opened and closed the doors for the newest routes.
     fn is_settled() -> bool;
+    /// Whether the traffic has looked at the doors once.
+    fn has_started() -> bool;
     fn shut() -> Vec<ShutDoor>;
     fn faults() -> Vec<FaultRecord>;
     /// The addresses that did not take the last connection.
@@ -30,6 +32,8 @@ pub shareable service Hub {
     /// Says whether this server is on the internet itself. Then Nekyia opens no encryption. Returns
     /// whether that is news.
     fn set_public(public: bool) -> bool;
+    /// The addresses of this server, so that no route leads back to Nekyia.
+    fn set_own(addresses: Vec<str>);
 }
 
 pub struct HubState {
@@ -44,10 +48,13 @@ pub struct HubState {
     turn: u64 = 0,
     /// Until it is known, no encryption is opened.
     public: Option<bool> = .None,
+    own: Vec<str> = [],
+    /// Stands in every request that is passed on. A request that comes back with it goes in a circle.
+    mark: str = "",
 }
 
 pub layer Hub.Live: Gate, Hub needs { std.sys.Clock, std.sys.Random } {
-    let state: Shared<Mutex<HubState>> = Shared.new_mutex<HubState>(HubState {})
+    let state: Shared<Mutex<HubState>> = new_hub()
     defer free_hub(move state)
 
     fn decide(ask: Ask) -> Way { Shared.with_mutex<HubState, Way>(state) { mut s => decide_way(mut s, ask) } }
@@ -58,7 +65,7 @@ pub layer Hub.Live: Gate, Hub needs { std.sys.Clock, std.sys.Random } {
 
     fn save_fault(host: str, method: str, path: str, fault: Fault) -> str {
         let number = random_name()
-        let record = FaultRecord { number: number.clone(), time: std.time.format_rfc3339(std.sys.Clock.wall()), host: host.clone(), method: method.clone(), path: shorten(path, 200), fault: fault.clone() }
+        let record = FaultRecord { number: number.clone(), time: std.time.format_rfc3339(std.sys.Clock.wall()), host: host.clone(), method: shorten(method, 20), path: shorten(path, 200), fault: fault.clone() }
         Shared.with_mutex<HubState, ()>(state) { mut s =>
             if s.faults.len() >= KEPT_FAULTS { s.faults = s.faults.slice(1, s.faults.len()) }
             s.faults.push(record.clone())
@@ -88,6 +95,7 @@ pub layer Hub.Live: Gate, Hub needs { std.sys.Clock, std.sys.Random } {
         }
     }
     fn is_settled() -> bool { Shared.with_mutex<HubState, bool>(state) { mut s => is_settled_now(s) } }
+    fn has_started() -> bool { Shared.with_mutex<HubState, bool>(state) { mut s => s.handled.is_some() } }
     fn shut() -> Vec<ShutDoor> { Shared.with_mutex<HubState, Vec<ShutDoor>>(state) { mut s => s.shut.clone() } }
     fn faults() -> Vec<FaultRecord> { Shared.with_mutex<HubState, Vec<FaultRecord>>(state) { mut s => s.faults.clone() } }
     fn silent() -> Vec<str> { Shared.with_mutex<HubState, Vec<str>>(state) { mut s => s.silent.clone() } }
@@ -102,7 +110,8 @@ pub layer Hub.Live: Gate, Hub needs { std.sys.Clock, std.sys.Random } {
         }
     }
 
-    fn set_addresses(name: str, addresses: Vec<str>) { Shared.with_mutex<HubState, ()>(state) { mut s => s.addresses.insert(name.clone(), addresses.clone()) } }
+    fn set_addresses(name: str, addresses: Vec<str>) { Shared.with_mutex<HubState, ()>(state) { mut s => s.addresses.insert(name.clone(), addresses.filter { a => is_possible(a) }) } }
+    fn set_own(addresses: Vec<str>) { Shared.with_mutex<HubState, ()>(state) { mut s => s.own = addresses.clone() } }
     fn set_public(public: bool) -> bool {
         Shared.with_mutex<HubState, bool>(state) { mut s =>
             let news = s.public != .Some(public)
@@ -112,10 +121,25 @@ pub layer Hub.Live: Gate, Hub needs { std.sys.Clock, std.sys.Random } {
     }
 }
 
+/// Whether a name may stand for this address. Loopback is fine, but not what `is_local` also holds,
+/// such as the address where clouds hand out passwords.
+priv fn is_possible(address: str) -> bool {
+    let ip = std.sys.IpAddr.parse(address) catch { std.Malformed { .. } => return false }
+    is_loopback(ip) || !is_local(address)
+}
+
+/// Whether Nekyia itself listens there.
+priv fn is_nekyia(s: HubState, ip: str, port: u16) -> bool {
+    let at = std.sys.IpAddr.parse(ip) catch { std.Malformed { .. } => return false }
+    (is_loopback(at) || s.own.contains(ip)) && wanted_doors(s.table, s.boundary).any { d => d.port == port && (d.address == "" || d.address == ip) }
+}
+
 priv fn is_settled_now(s: HubState) -> bool {
     let .Some(handled) = s.handled else { return true }
     handled == wanted_doors(s.table, s.boundary)
 }
+
+priv fn new_hub() -> Shared<Mutex<HubState>> needs { std.sys.Random, std.sys.Clock } { Shared.new_mutex<HubState>(HubState { mark: "nekyia-${random_name()}" }) }
 
 priv fn free_hub(move state: Shared<Mutex<HubState>>) { Shared.release_mutex<HubState>(move state) }
 
@@ -149,6 +173,7 @@ priv fn add_door(mut doors: Vec<Door>, address: str, port: u16, protocol: Protoc
 }
 
 priv fn decide_way(mut s: HubState, ask: Ask) -> Way {
+    if s.mark != "" && ask.headers.any({ h => std.text.eq_ignore_ascii_case(h.name, "via") && h.value.contains(s.mark) }) { return .Fault { fault: circle("", "") } }
     let .Some(at) = find_entry(s.table, ask) else {
         if allowed_names(s.boundary, ask.host, ask.port, ask.protocol).is_empty() {
             return .Fault { fault: Fault { status: 404, code: "OUTSIDE_BOUNDARY", cause: "The owner has not allowed this name on port ${ask.port}" } }
@@ -167,16 +192,30 @@ priv fn decide_way(mut s: HubState, ask: Ask) -> Way {
     if choice.fault.len() > 0 { return .Fault { fault: Fault { status: 500, code: "SERVICE_UNREACHABLE", cause: "The service cannot be used: ${choice.fault}", route, service: choice.name.clone() } } }
     let answering: Vec<std.sys.SocketAddr> = []
     let silent: Vec<std.sys.SocketAddr> = []
+    let is_circle = false
     for k in 0..choice.targets.len() {
         let t = choice.targets[(k + s.turn % choice.targets.len()) % choice.targets.len()].clone()
         let ips: Vec<str> = if (try std.sys.IpAddr.parse(t.host)).is_ok() { [t.host.clone()] } else { s.addresses.get_cloned(t.host) ?? [] }
         for ip in ips {
+            if is_nekyia(s, ip, t.port) {
+                is_circle = true
+                continue
+            }
             let one = std.sys.SocketAddr.parse_ip(ip, t.port) catch { std.Malformed { .. } => continue }
             if s.silent.contains(one.text()) { silent.push(one) } else { answering.push(one) }
         }
     }
     // An address that was silent is still tried, but last.
     answering.append_move(move silent)
+    if answering.is_empty() && is_circle { return .Fault { fault: circle(route, choice.name) } }
     if answering.is_empty() { return .Fault { fault: Fault { status: 503, code: "SERVICE_UNREACHABLE", cause: "The service has no address that is ready", route, service: choice.name.clone() } } }
-    .Pass { route, service: choice.name.clone(), targets: answering, request: served.request.clone(), answer: served.answer.clone() }
+    .Pass { route, service: choice.name.clone(), targets: answering, request: with_mark(served.request, s.mark), answer: served.answer.clone() }
+}
+
+priv fn circle(route: str, service: str) -> Fault { Fault { status: 508, code: "TARGET_NOT_POSSIBLE", cause: "The route leads back to Nekyia itself", route: route.clone(), service: service.clone() } }
+
+priv fn with_mark(changes: Vec<HeaderChange>, mark: str) -> Vec<HeaderChange> {
+    let all = changes.clone()
+    if mark != "" { all.push(HeaderChange { add: [Header { name: "Via", value: "1.1 $mark" }] }) }
+    all
 }

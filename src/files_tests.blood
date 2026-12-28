@@ -76,3 +76,30 @@ test "without a boundary file nothing is allowed, and a damaged one is a fault" 
         assert (try read_boundary(FOLDERS)).is_err()
     }
 }
+
+test "a new or changed file cannot push out one that is in use" {
+    provide { std.sys.MemFs } {
+        put("/routes/m.yaml", "${route_file("one")}\n---\n${route_file("two")}")?
+        let first = load_files(FOLDERS, [])
+        assert first.world.routes.len() == 2
+        put("/routes/a.yaml", route_file("one"))?
+        let second = load_files(FOLDERS, first.files)
+        assert second.world.routes.len() == 2 && second.faults.len() == 1 && second.faults[0].path == "/routes/a.yaml"
+        // A route can move to another file.
+        put("/routes/m.yaml", route_file("two"))?
+        let third = load_files(FOLDERS, second.files)
+        assert third.faults.is_empty() && third.world.routes.len() == 2
+    }
+}
+
+test "an empty file does not take its routes away" {
+    provide { std.sys.MemFs } {
+        put("/routes/a.yaml", route_file("a"))?
+        let first = load_files(FOLDERS, [])
+        for text in ["", "# nothing\n", "---\n"] {
+            put("/routes/a.yaml", text)?
+            let l = load_files(FOLDERS, first.files)
+            assert l.files == first.files && l.faults.len() == 1 && l.faults[0].kept
+        }
+    }
+}

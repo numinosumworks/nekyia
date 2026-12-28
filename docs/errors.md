@@ -18,6 +18,7 @@ Every answer that is not `ok` has a fixed code, a plain cause and what to do nex
 | `CERTIFICATE_INVALID` | A certificate is damaged, expired, or does not fit its key or its names. The one before it stays in use | Repair the certificate in the folder, or check the program that makes it |
 | `HTTPS_NOT_SAFE` | This server has a public address. Blood's encryption is not audited, so Nekyia opens no HTTPS there | Use Nekyia on a server at home, or let the service do its own encryption |
 | `CLUSTER_UNREACHABLE` | The cluster cannot be read, so its routes cannot be updated. The saved ones are still served | Check that the cluster runs. If it was installed again, the owner runs `sudo nekyia connect` |
+| `TOO_MANY_CALLS` | One user has too many programs that ask Nekyia at the same time | Try again in a few seconds |
 | `APPROVAL_NEEDED` | Only the owner can do this | Give the owner the exact command in `next`. An agent never runs it itself |
 | `CHANGES_PAUSED` | The emergency stop is on | The owner runs `sudo nekyia resume` |
 | `CHANGE_LIMIT_REACHED` | There were too many changes in the last hour | Wait until the time in `until`, or the owner runs `sudo nekyia limit NUMBER` |

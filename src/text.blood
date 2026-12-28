@@ -61,6 +61,18 @@ priv fn plain_path(path: str) -> Option<str> {
     .Some(out.to_str() ?? "")
 }
 
+/// A path as a visitor sends it: everything outside plain ASCII is written with `%`.
+priv fn as_sent(path: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(path) {
+        if b > ' ' && b < 127 { out.push_byte(b) } else {
+            out.push_byte('%')
+            out.push_hex(b.to_u64(), 2, .Upper)
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
 /// Whether `part` is `.` or `..`. Some services drop what follows a `;`.
 priv fn is_dots(part: std.bytes.Bytes) -> bool {
     let end: u64 = 0

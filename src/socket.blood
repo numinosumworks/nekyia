@@ -33,7 +33,11 @@ struct NoSocket { path: str }
 const MAX_CALL: u64 = 65_536
 const MAX_TOOL_ANSWER: u64 = 1_048_576
 /// How many programs are answered at once. Others wait for their turn.
-const TOOL_PLACES: u64 = 8
+const TOOL_PLACES: u64 = 40
+/// How many of these one user can have, and all users except the administrator together. So nobody
+/// can keep the owner from the emergency stop.
+const USER_PLACES: u64 = 28
+const SHARED_PLACES: u64 = 36
 /// A request must arrive within this time.
 const CALL_MS: u64 = 10_000
 /// How long a command waits for its answer.
@@ -71,29 +75,55 @@ fn is_left_behind(path: str) -> bool needs { std.sys.Fs, std.sys.Unix, std.sys.N
 
 /// Answers tool calls on `listener` until the surrounding scope is cancelled.
 fn accept_tools(listener: std.os.Fd, call_ms: u64) needs { Manage, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let users = Shared.new_mutex<Vec<u32>>([])
+    defer Shared.release_mutex<Vec<u32>>(move users)
     scope {
         let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for _ in 0..TOOL_PLACES { workers.push_linear(fork { answer_tools(listener, call_ms) }) }
+        for _ in 0..TOOL_PLACES { workers.push_linear(fork { answer_tools(listener, call_ms, users) }) }
         Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move workers) { move w => w.join_ok() }
     }
 }
 
-fn answer_tools(listener: std.os.Fd, call_ms: u64) needs { Manage, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn answer_tools(listener: std.os.Fd, call_ms: u64, users: Shared<Mutex<Vec<u32>>>) needs { Manage, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     while !std.tasks.scope_cancelled() {
         let accepted = try std.sys.Unix.accept(listener)
         match move accepted {
             // A broken connection only ends itself.
-            .Ok(fd) => answer_tool(move fd, call_ms) ?? (),
+            .Ok(fd) => answer_tool(move fd, call_ms, users) ?? (),
             .Err(_) => std.sys.Clock.sleep(std.time.millis(50)),
         }
     }
 }
 
+/// Gives this user a place, if there is one.
+fn take_place(users: Shared<Mutex<Vec<u32>>>, uid: u32) -> bool {
+    Shared.with_mutex<Vec<u32>, bool>(users) { mut all =>
+        let others = all.filter({ u => u != ADMINISTRATOR }).len()
+        let is_free = uid == ADMINISTRATOR || others < SHARED_PLACES && all.filter({ u => u == uid }).len() < USER_PLACES
+        if is_free { all.push(uid) }
+        is_free
+    }
+}
+
+fn leave_place(users: Shared<Mutex<Vec<u32>>>, uid: u32) {
+    Shared.with_mutex<Vec<u32>, ()>(users) { mut all =>
+        let left: Vec<u32> = []
+        let is_out = false
+        for u in all { if u == uid && !is_out { is_out = true } else { left.push(u) } }
+        all = left
+    }
+}
+
 /// Reads one line and answers with one line.
-fn answer_tool(move fd: std.os.Fd, call_ms: u64) needs { Manage, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+fn answer_tool(move fd: std.os.Fd, call_ms: u64, users: Shared<Mutex<Vec<u32>>>) needs { Manage, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     let conn = open_conn(move fd, call_ms * 1_000_000)?
     defer close_line(move conn)
     let who = Caller.of(std.sys.Unix.peer(conn.fd)?.uid())
+    if !take_place(users, who.uid) {
+        send_line(mut conn, failure("TOO_MANY_CALLS", "Too many programs of this user ask at the same time", Step { action: "try again in a few seconds", needs: "read" }))?
+        return
+    }
+    defer leave_place(users, who.uid)
     let deadline = std.sys.Clock.now() + call_ms * 1_000_000
     let answer = match read_line(mut conn, MAX_CALL, deadline)? {
         .Line { text } => match try std.json.decode<ToolCall>(text) {
@@ -104,8 +134,12 @@ fn answer_tool(move fd: std.os.Fd, call_ms: u64) needs { Manage, std.sys.Fs, std
         .Ended => wrong_call("The request ends before the end of its line"),
         .Silent => return,
     }
+    send_line(mut conn, answer)?
+}
+
+fn send_line(mut conn: Line, text: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     let tx = std.bytes.Bytes.new()
-    tx.push_str(answer)
+    tx.push_str(text)
     tx.push_byte('\n')
     send_all(mut conn, tx)?
 }
@@ -137,10 +171,7 @@ pub fn ask_server(socket: str, call: ToolCall) -> str needs { std.sys.Unix, std.
     try {
         let conn = open_conn(std.sys.Unix.connect(socket)?, ANSWER_MS * 1_000_000)?
         defer close_line(move conn)
-        let tx = std.bytes.Bytes.new()
-        tx.push_str(std.json.encode(call))
-        tx.push_byte('\n')
-        send_all(mut conn, tx)?
+        send_line(mut conn, std.json.encode(call))?
         let .Line { text } = read_line(mut conn, MAX_TOOL_ANSWER, std.sys.Clock.now() + ANSWER_MS * 1_000_000)? else { fail ServerSilent {} }
         text
     } catch {
@@ -152,13 +183,15 @@ pub fn ask_server(socket: str, call: ToolCall) -> str needs { std.sys.Unix, std.
 
 fn send_all(mut conn: Line, tx: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     let sent: u64 = 0
+    // For all of it, because a program that reads slowly would hold its place for ever.
+    let deadline = std.sys.Clock.now() + conn.idle_ns
     while sent < tx.len() {
         let n = try { std.sys.Net.send_from(conn.fd, tx, sent)? } catch {
             std.sys.IoError { kind: .WouldBlock, .. } => 0,
             _ => ?,
         }
         sent += n
-        if n == 0 && !wait(mut conn, .Writable, std.sys.Clock.now() + conn.idle_ns)? {
+        if n == 0 && !wait(mut conn, .Writable, deadline)? {
             fail std.sys.IoError { kind: .TimedOut, path: "" }
         }
     }

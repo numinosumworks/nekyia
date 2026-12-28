@@ -12,13 +12,15 @@ pub struct CertificateFault { path: str, why: str, kept: bool }
 @derive(std.Eq, std.Show)
 pub struct CertificateFiles { chain: str, key: str }
 
-linear struct Held { info: CertificateInfo, server: tls.TlsServer }
+linear struct Held { info: CertificateInfo, key: str, server: tls.TlsServer }
 
 linear struct Safe {
     held: Vec<Held>,
     faults: Vec<CertificateFault> = [],
     /// The checksum of the files as they were last tried.
     tried: Vec<(str, str)> = [],
+    /// Certificates whose files were both gone the last time.
+    gone: Vec<str> = [],
 }
 
 /// Holds the certificates and their keys. The keys never leave it.
@@ -128,10 +130,37 @@ priv fn names_in(folder: str) -> Vec<str> needs { std.sys.Fs } {
     names
 }
 
-/// Why a certificate is not used.
-priv struct Unfit { why: str }
+/// Why a certificate is not used. `wait` when only the time has to change.
+priv struct Unfit { why: str, wait: bool = false }
+
+/// Stops using certificates whose files the owner removed. They must be gone twice in a row, because a
+/// program that renews them can remove them for a moment.
+priv fn drop_removed(mut s: Safe) needs { Log, std.sys.Fs, std.sys.Clock } {
+    let before = std.mem.take(mut s.gone)
+    let at: u64 = 0
+    while at < s.held.len_linear() {
+        let path = s.held[at].info.path.clone()
+        // A folder that cannot be read says nothing.
+        if (try std.sys.Fs.exists(path)) != .Ok(false) || (try std.sys.Fs.exists(s.held[at].key)) != .Ok(false) {
+            at += 1
+            continue
+        }
+        if !before.contains(path) {
+            s.gone.push(path)
+            at += 1
+            continue
+        }
+        // The last one takes its place.
+        let last = s.held.pop_linear() catch { std.NotFound { .. } => return }
+        if at < s.held.len_linear() { free_held(std.mem.replace<Held>(mut s.held[at], move last)) } else { free_held(move last) }
+        s.tried.retain { t => t.0 != path }
+        s.faults.retain { f => f.path != path }
+        log_event(Event { event: "certificate removed", about: path })
+    }
+}
 
 priv fn refresh_safe(folder: str, mut s: Safe) needs { Log, std.sys.Fs, std.sys.Clock } {
+    drop_removed(mut s)
     for files in find_certificates(folder) {
         let path = files.chain.clone()
         let now = std.sys.Clock.wall().ns / 1_000_000_000
@@ -142,10 +171,11 @@ priv fn refresh_safe(folder: str, mut s: Safe) needs { Log, std.sys.Fs, std.sys.
             let before = s.tried.find_index({ t => t.0 == path })
             if before is .Some(i) && s.tried[i].1 == sum { continue }
             if before is .Some(i) { s.tried[i] = (path.clone(), sum) } else { s.tried.push((path.clone(), sum)) }
-            use_certificate(mut s, path, chain, key, now)?
+            use_certificate(mut s, files, chain, key, now)?
             s.faults.retain { f => f.path != path }
             log_event(Event { event: "certificate used", about: path.clone() })
-        } catch { Unfit { why } => {
+        } catch { Unfit { why, wait } => {
+            if wait { s.tried.retain { t => t.0 != path } }
             let kept = false
             for i in 0..s.held.len_linear() { if s.held[i].info.path == path { kept = true } }
             let fault = CertificateFault { path: path.clone(), why: why.clone(), kept }
@@ -168,17 +198,18 @@ priv fn read_pem(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Unfit } {
 }
 
 /// Checks a certificate and puts it in the place of the one before.
-priv fn use_certificate(mut s: Safe, path: str, chain: Vec<u8>, key: Vec<u8>, now: i64) fails { Unfit } {
+priv fn use_certificate(mut s: Safe, files: CertificateFiles, chain: Vec<u8>, key: Vec<u8>, now: i64) fails { Unfit } {
+    let path = files.chain.clone()
     let info = certificate_info(path, chain)?
-    if now < info.not_before { fail Unfit { why: "it is not valid yet" } }
-    if now > info.not_after { fail Unfit { why: "it has expired" } }
+    if now < info.not_before { fail Unfit { why: "it is not valid yet", wait: true } }
+    if now > info.not_after { fail Unfit { why: "it has expired", wait: true } }
     let place: Option<u64> = .None
     for i in 0..s.held.len_linear() { if s.held[i].info.path == path { place = .Some(i) } }
     if place is .Some(i) {
         for name in s.held[i].info.names { if !info.names.contains(name) { fail Unfit { why: "it does not have the name $name, which the one before it has" } } }
     }
     let server = make_server(chain, key, info.names)?
-    let held = Held { info: CertificateInfo { path: path.clone(), names: info.names.clone(), not_after: info.not_after }, server: move server }
+    let held = Held { info: CertificateInfo { path: path.clone(), names: info.names.clone(), not_after: info.not_after }, key: files.key.clone(), server: move server }
     if place is .Some(i) { free_held(std.mem.replace<Held>(mut s.held[i], move held)) } else { s.held.push_linear(move held) }
 }
 

@@ -11,11 +11,11 @@ Read [the assignment](first-version.md) first, then continue from "Next".
 |---|---|---|
 | 0 | Set up | done |
 | 1 | Throwaway test, results in `docs/proof.md` | done |
-| 2 | Routes and boundary, without a network | busy: built, review missing |
-| 3 | Traffic | busy: built, 10 GB and one hour running on GitHub, review missing |
-| 4 | Encryption | busy: built, review missing |
-| 5 | Agent interface | busy: built, review missing |
-| 6 | Kubernetes | open |
+| 2 | Routes and boundary, without a network | done, [reviewed](../reviews/traffic.md) |
+| 3 | Traffic | busy: built and [reviewed](../reviews/traffic.md), 10 GB and one hour running on GitHub |
+| 4 | Encryption | done, [reviewed](../reviews/traffic.md) |
+| 5 | Agent interface | done, [reviewed](../reviews/agent.md) |
+| 6 | Kubernetes | busy: routes and their status work with a cluster played by a test, `connect` missing |
 | 7 | Install, upgrade, rollback, uninstall | open |
 | 8 | Operator skill, documents and the full list | open |
 
@@ -61,6 +61,12 @@ The list from [the design](../design.md). A box is ticked only after the command
 | `allow`, `disallow` and `https` show first what they do and need `--confirm`. `resume` and `limit` work at once | A preview shows the owner which traffic changes. The other two change no traffic |
 | During the stop, the owner cannot use `allow` either, and must use `resume` first | The stop freezes every route, whoever asks |
 | `doctor` names the user of a program that holds a port, not the program | Nekyia does not run as root, so the system does not tell it |
+| Nekyia asks the cluster every three seconds instead of watching it | Less code, it repairs itself, and a home cluster is small |
+| A route file without any object counts as damaged | A program that writes the file, or a power failure, can leave it empty. To take routes away, remove the file |
+| A certificate is no longer used when both its files are gone | An owner who removes a stolen key expects that |
+| When all 1024 places are used, a new visitor gets the place of one that keeps Nekyia waiting | Otherwise a few programs could keep everybody out |
+| Every request that is passed on carries a `Via` header with a random name of this Nekyia | A route that leads back to Nekyia is noticed at the second pass |
+| A name with one dot at the end is the same name | It is valid. An earlier test of mine refused it |
 | Over HTTPS, the name in the request must be the name the encryption was made for, or the answer is 421 | One connection must not reach another name |
 
 ## Blocked
@@ -70,5 +76,4 @@ The list from [the design](../design.md). A box is ticked only after the command
 ## Next
 
 1. Look at the `traffic` run on GitHub (10 GB and an hour-long WebSocket) and write its numbers into the list above.
-2. Let a second agent review steps 2 to 5, and fix what is serious.
-3. Go on with step 6, Kubernetes: `docs/plans/step-6-kubernetes.md`, not yet written.
+2. Step 6: `connect` and the tests on a real k3s, then the official tests: [plan](step-6-kubernetes.md).

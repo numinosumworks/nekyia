@@ -7,12 +7,13 @@ const MADE: str = "nekyia"
 @std.Json(deny_unknown_fields)
 pub struct ExposeArgs { name: str, to: str, path: str = "/", passthrough: bool = false }
 
-/// `photos.home.example` becomes `photos-home-example`, which is a valid name for an object.
-fn slug(host: str) -> str {
+/// `photos.home.example` becomes `photos-home-example`, which is a valid name for an object. `more`
+/// is what tells it apart from others with this host, or empty.
+fn slug(host: str, more: str) -> str {
     let text = if host.starts_with("*.") { "any-${host[2..]}" } else { host.clone() }
     let plain = text.replace(".", "-")
     // Two names must never become the same one.
-    if host.contains("-") || host.starts_with("*") || plain.len() > 40 { "${plain[..std.num.min(plain.len(), 40)]}-${sha256_hex(host)[..6]}" } else { plain }
+    if more != "" || host.contains("-") || host.starts_with("*") || plain.len() > 40 { "${plain[..std.num.min(plain.len(), 40)]}-${sha256_hex("$host $more")[..12]}" } else { plain }
 }
 
 fn expose_command(args: ExposeArgs) -> str {
@@ -38,9 +39,18 @@ fn read_target(text: str) -> Target fails { std.Malformed } {
     let host: str = text[..colon].clone()
     let port = std.num.parse_u64(text[colon + 1..]) catch { std.Malformed { .. } | std.Overflow { .. } => fail std.Malformed { at: colon } }
     // Something such as 1.2.3 is a broken address and no name.
-    let is_name = is_host_name(host) && !host.starts_with("*") && !(host.byte(host.len() - 1) >= '0' && host.byte(host.len() - 1) <= '9')
+    let is_name = is_host_name(host) && !host.starts_with("*") && !is_number_name(host)
     if !is_name || port == 0 || port > 65535 { fail std.Malformed { at: 0 } }
     Target { host, port: port.to_u16() }
+}
+
+/// Whether the last part is a number, such as in `1.2.3` or `0xa9fea9fe`. Systems read these as addresses.
+fn is_number_name(host: str) -> bool {
+    let parts = host.split(".")
+    let last = parts[parts.len() - 1].clone()
+    if last.starts_with("0x") { return true }
+    for b in std.bytes.of_str(last) { if b < '0' || b > '9' { return false } }
+    true
 }
 
 /// The file with everything that one exposed service needs.
@@ -73,6 +83,8 @@ fn try_table(k: Known, files: Vec<UsedFile>) -> Table {
 }
 
 const SHOWN_LINES: u64 = 40
+/// Paths can be long, and an answer must stay readable.
+const SHOWN_LENGTH: u64 = 400
 
 /// What is different for visitors, in words. This compares what is really served.
 fn served_lines(before: Table, after: Table) -> Vec<str> {
@@ -86,6 +98,7 @@ fn served_lines(before: Table, after: Table) -> Vec<str> {
         } else { lines.push("$place goes to $to") }
     }
     for (place, to) in old { if !new.any({ n => n.0 == place }) { lines.push("$place is no longer served. Before, it went to $to") } }
+    lines = lines.map { l => shorten(l, SHOWN_LENGTH) }
     if lines.len() > SHOWN_LINES {
         let more = lines.len() - SHOWN_LINES
         lines = lines.slice(0, SHOWN_LINES)
@@ -98,10 +111,23 @@ fn served_lines(before: Table, after: Table) -> Vec<str> {
 fn served_places(t: Table) -> Vec<(str, str)> {
     let found: Vec<(str, str)> = []
     for e in t.entries {
+        // What is passed on unopened never gets to HTTPS.
+        if e.protocol == .Https && t.entries.any({ o => hides_https(o, e) }) { continue }
         let place = entry_place(e)
         if !found.any({ f => f.0 == place }) { found.push((place, served_to(t.served[e.served]))) }
     }
     found
+}
+
+/// Whether `tls` takes all connections for the name of `https`, because they are passed on unopened.
+fn hides_https(tls: Entry, https: Entry) -> bool {
+    tls.protocol == .Tls && https.protocol == .Https && tls.port == https.port && tls.address == https.address && (tls.host == https.host || fits_host(tls.host, https.host))
+}
+
+/// The route in `before` whose HTTPS the route `id` in `after` would take away.
+fn loses_https(before: Table, after: Table, id: Id) -> Option<Id> {
+    for e in before.entries { if e.id != id && after.entries.any({ o => o.id == id && hides_https(o, e) }) && !before.entries.any({ o => hides_https(o, e) }) { return .Some(e.id.clone()) } }
+    .None
 }
 
 /// Such as `http://photos.home.example/x`.
@@ -140,13 +166,25 @@ fn outside_boundary(name: str) -> Refused {
 
 fn wrong_expose(why: str) -> Refused { Refused { code: "WRONG_USE", cause: why.clone(), next: [Step { action: "expose NAME --to ADDRESS:PORT", needs: "operate" }] } }
 
-fn plan_expose(place: Place, args: ExposeArgs) -> Plan needs { Keeper, Hub, std.sys.Net } fails { Refused } {
+/// The longest path that `expose` takes.
+const MAX_PATH: u64 = 1000
+
+/// Whether `path` can be compared with those that visitors send.
+fn is_sent_path(path: str) -> bool {
+    path.starts_with("/") && path.len() <= MAX_PATH && plain_path(path) == .Some(path.clone())
+}
+
+/// `/api/` and `/api` fit the same requests.
+fn without_slash(path: str) -> str { if path.len() > 1 && path.ends_with("/") { path[..path.len() - 1].clone() } else { path.clone() } }
+
+fn plan_expose(place: Place, asked: ExposeArgs) -> Plan needs { Keeper, Hub, std.sys.Net } fails { Refused } {
+    let args = ExposeArgs { path: without_slash(as_sent(asked.path)), ..asked.clone() }
     if !is_host_name(args.name) { fail wrong_expose("name must be a host name in lower case, such as photos.home.example") }
-    if args.path != "/" && (args.passthrough || !args.path.starts_with("/") || !is_plain(args.path) || plain_path(args.path) != .Some(args.path.clone())) { fail wrong_expose("path must start with / and be plain, such as /photos, and is not possible with passthrough") }
+    if args.path != "/" && (args.passthrough || !is_plain(asked.path) || !is_sent_path(args.path)) { fail wrong_expose("path must start with /, be plain, such as /photos, and have at most $MAX_PATH characters. It is not possible with passthrough") }
     let target = read_target(args.to) catch { std.Malformed { .. } => fail wrong_expose("to must be an address or a name with a port, such as 192.168.1.5:8080 or nas.lan:80") }
     check_target(target)?
     let known = Keeper.known()
-    let id = "${slug(args.name)}${if args.path == "/" && !args.passthrough { "" } else { "-${sha256_hex("${args.passthrough} ${args.path}")[..6]}" }}"
+    let id = slug(args.name, if args.passthrough { "passthrough" } else if args.path == "/" { "" } else { args.path.clone() })
     let write = FileWrite { path: "${place.folders.data}/routes/$id.yaml", text: .Some(exposed_text(known.gateway_id(), id, args, target)) }
     let old = known.files.find_index({ f => f.path == write.path })
     let effects = Effects { action: "expose", target: "$MADE/$id", lines: [] }
@@ -155,17 +193,20 @@ fn plan_expose(place: Place, args: ExposeArgs) -> Plan needs { Keeper, Hub, std.
         fail conflict("$MADE/$id")
     }
     for e in known.table.entries {
-        if e.host == args.name && (e.protocol == .Tls) == args.passthrough && (args.passthrough || !e.fit.exact && e.fit.path == args.path && e.fit.method == "" && e.fit.headers.is_empty() && e.fit.query.is_empty()) { fail conflict("${e.id.space}/${e.id.name}") }
+        if e.host == args.name && (e.protocol == .Tls) == args.passthrough && (args.passthrough || !e.fit.exact && without_slash(e.fit.path) == args.path && e.fit.method == "" && e.fit.headers.is_empty() && e.fit.query.is_empty()) { fail conflict("${e.id.space}/${e.id.name}") }
     }
     let writes: Vec<FileWrite> = [write]
     let after = try_table(known, with_writes(known, writes))
+    if loses_https(known.table, after, Id { space: MADE, name: id.clone() }) is .Some(other) { fail conflict("${other.space}/${other.name}") }
     // A name that is only partly allowed is refused too, so that the owner decides about all of it.
     if !after.entries.any({ e => e.id.space == MADE && e.id.name == id && e.host == args.name }) { fail outside_boundary(args.name) }
     effects.lines = served_lines(known.table, after)
     // A wider route can have taken these requests until now.
     for e in after.entries {
-        if e.id.space != MADE || e.id.name != id || e.host.starts_with("*") { continue }
-        let before = find_entry(known.table, Ask { address: e.address.clone(), port: e.port, protocol: e.protocol, host: e.host.clone(), path: args.path.clone() })
+        if e.id.space != MADE || e.id.name != id { continue }
+        // One of the names that a wildcard stands for.
+        let host = if e.host.starts_with("*") { "nekyia-any-name${e.host[1..]}" } else { e.host.clone() }
+        let before = find_entry(known.table, Ask { address: e.address.clone(), port: e.port, protocol: e.protocol, host, path: args.path.clone() })
         if before is .Some(b) { effects.lines.push("Until now, ${entry_place(e)} went to ${served_to(known.table.served[known.table.entries[b].served])}, because of the route ${known.table.entries[b].id.space}/${known.table.entries[b].id.name}") }
     }
     let plan = Plan { effects, writes }
@@ -178,21 +219,11 @@ fn conflict(route: str) -> Refused { Refused { code: "ROUTE_CONFLICT", cause: "T
 
 /// Refuses addresses that lead back to Nekyia or that are no service.
 fn check_target(t: Target) needs { Hub } fails { Refused } {
-    let is_self = t.host == "localhost"
+    // Every name under localhost is this server (RFC 6761).
+    let is_self = t.host == "localhost" || t.host.ends_with(".localhost")
     if (try std.sys.IpAddr.parse(t.host)) is .Ok(ip) {
-        let bad = match ip {
-            .V4(v4) => {
-                let o = v4.octets()
-                is_self = o[0] == 127
-                o[0] == 0 || o[0] >= 224 || o[0] == 169 && o[1] == 254
-            }
-            .V6(v6) => {
-                let o = v6.octets()
-                is_self = ip.text() == "::1"
-                o[0] == 0 && !is_self || o[0] >= 254
-            }
-        }
-        if bad { fail Refused { code: "TARGET_NOT_POSSIBLE", cause: "${t.host} is not the address of one service", next: [Step { action: "use the address of the service", needs: "operate" }] } }
+        is_self = is_loopback(ip)
+        if !is_self && is_local(t.host) { fail Refused { code: "TARGET_NOT_POSSIBLE", cause: "${t.host} is not the address of one service", next: [Step { action: "use the address of the service", needs: "operate" }] } }
     }
     if is_self && Hub.doors().any({ d => d.port == t.port }) { fail Refused { code: "TARGET_NOT_POSSIBLE", cause: "Nekyia itself listens on port ${t.port}, so requests would go round for ever", next: [Step { action: "use the port of the service", needs: "operate" }] } }
 }
@@ -287,7 +318,12 @@ fn plan_undo(place: Place, number: u64) -> Plan needs { Keeper, std.sys.Fs } fai
         // Only files that Nekyia makes itself, also if somebody changed the history.
         if !is_made(place, f.path) || f.path.contains("..") || known.files.any({ k => k == f }) { continue }
         let one: Vec<FileWrite> = [FileWrite { path: f.path.clone(), text: .Some(f.text.clone()) }]
-        let table = try_table(known, with_writes(known, one))
+        let files = with_writes(known, one)
+        if !load_used(files).faults.is_empty() {
+            lines.push("${f.path[place.folders.data.len() + 8..]} stays out, because another file uses its name now")
+            continue
+        }
+        let table = try_table(known, files)
         for r in routes_in(f) {
             let name = "${r.meta.id.space}/${r.meta.id.name}"
             if !table.verdicts.any({ v => v.route == r.meta.id && v.tls == r.tls && v.accepted == "Accepted" }) {
@@ -297,6 +333,10 @@ fn plan_undo(place: Place, number: u64) -> Plan needs { Keeper, std.sys.Fs } fai
             let other = known.table.entries.find_index({ e => (e.protocol == .Tls) == r.tls && r.hosts.contains(e.host) && r.rules.any({ rule => rule.matches.any { m => m.path == e.fit.path && m.exact == e.fit.exact } }) && e.id.space != MADE })
             if other is .Some(i) {
                 lines.push("$name stays out, because the route ${known.table.entries[i].id.space}/${known.table.entries[i].id.name} uses its name and path now")
+                continue
+            }
+            if loses_https(known.table, table, r.meta.id) is .Some(loser) && loser.space != MADE {
+                lines.push("$name stays out, because it would take the HTTPS of the route ${loser.space}/${loser.name}")
                 continue
             }
             writes.append_cloned(one)

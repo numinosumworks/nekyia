@@ -13,7 +13,9 @@ pub struct Patience {
     connect: u64 = 5_000,
     /// Without any data in either direction. WebSockets and streams can be silent for long.
     silent: u64 = 7_200_000,
-    /// For the visitor to take the end of the last answer.
+    /// Without any data while the visitor still has to send the rest of a request.
+    upload: u64 = 60_000,
+    /// For the visitor to close after the last answer.
     last: u64 = 5_000,
 }
 
@@ -42,6 +44,8 @@ linear struct Conn {
     connecting: bool = false,
     /// Its turn ended while there was more to do. The system does not report that.
     again: bool = false,
+    /// When data last moved.
+    moved_at: u64 = 0,
     /// When it is closed, unless something happens before.
     deadline: u64,
     /// Tells this connection apart from an earlier one in the same place.
@@ -82,7 +86,7 @@ priv fn carry(listen: Vec<str>, patience: Patience, stopping: std.sync.WaitFlag,
             let open: u64 = 0
             for at in 0..conns.len_linear() {
                 if conns[at].client.fd.is_none() { continue }
-                let idle = conns[at].flow.stage == .Start && conns[at].flow.from_client.len() == 0
+                let idle = conns[at].flow.stage == .Start && conns[at].flow.from_client.len() == 0 && waiting(conns[at]) == 0
                 if now >= conns[at].deadline || end.is_some() && idle { time_over(mut poll, mut conns[at], at, patience) } else { open += 1 }
             }
             if end is .Some(at) && (open == 0 || now >= at) { return }
@@ -169,13 +173,14 @@ priv fn take_visitors(mut poll: std.sys.Poller, mut conns: Vec<Conn>, doors: Vec
                 return
             }
             .Ok(fd) => {
-                let .Some(at) = free_place(mut poll, mut conns) else {
+                let .Some(at) = free_place(mut poll, mut conns, std.sys.Clock.now()) else {
                     std.sys.Net.close_quiet(move fd)
                     continue
                 }
                 conns[at].flow = Flow.new(doors[door].door.address, doors[door].door.port, doors[door].door.sealed)
                 conns[at].age = (conns[at].age + 1) & 0xff_ffff_ffff
-                conns[at].deadline = std.sys.Clock.now() + patience.start * 1_000_000
+                conns[at].moved_at = std.sys.Clock.now()
+                conns[at].deadline = conns[at].moved_at + patience.start * 1_000_000
                 put_fd(mut conns[at].client, move fd)
                 go_on(mut poll, mut conns[at], at, false, patience)
             }
@@ -183,14 +188,35 @@ priv fn take_visitors(mut poll: std.sys.Poller, mut conns: Vec<Conn>, doors: Vec
     }
 }
 
-/// A place for a new connection. When all are used, the one that waits longest for a request goes.
-priv fn free_place(mut poll: std.sys.Poller, mut conns: Vec<Conn>) -> Option<u64> needs { std.sys.Net, std.sys.Poll } {
+/// How long an answer or a stream must be silent before a new visitor can take its place.
+const QUIET_NS: u64 = 60_000_000_000
+
+/// Which connections go first when all places are used, or `.None` for those that stay.
+priv fn worth(c: Conn, now: u64) -> Option<u64> {
+    match c.flow.stage {
+        .Start | .Open | .Last | .Gone => .Some(0),
+        .Connect => .Some(1),
+        .Passing if !(c.flow.request_body is .None) => .Some(1),
+        .Passing => if now - c.moved_at > QUIET_NS { .Some(2) } else { .None },
+        .Tunnel => if now - c.moved_at > QUIET_NS { .Some(3) } else { .None },
+    }
+}
+
+/// What the visitor has not taken yet.
+priv fn waiting(c: Conn) -> u64 { c.flow.to_client.len() + c.wire_out.len() }
+
+/// A place for a new connection. When all are used, one that waits for its visitor goes, and then
+/// the one that is silent for longest.
+priv fn free_place(mut poll: std.sys.Poller, mut conns: Vec<Conn>, now: u64) -> Option<u64> needs { std.sys.Net, std.sys.Poll } {
     let oldest: Option<u64> = .None
+    let least: (u64, u64) = (0, 0)
     for i in 0..conns.len_linear() {
         if conns[i].client.fd.is_none() { return .Some(i) }
-        if conns[i].flow.stage != .Start { continue }
-        if oldest is .Some(o) && conns[o].deadline <= conns[i].deadline { continue }
+        let .Some(rank) = worth(conns[i], now) else { continue }
+        let mine = (rank, if rank == 0 { conns[i].deadline } else { conns[i].moved_at })
+        if oldest.is_some() && (least.0 < mine.0 || least.0 == mine.0 && least.1 <= mine.1) { continue }
         oldest = .Some(i)
+        least = mine
     }
     if conns.len_linear() < MAX_CONNECTIONS {
         conns.push_linear(Conn { flow: Flow.new("", 0, false), lock: .Off, wire_in: std.bytes.Bytes.new(), wire_out: std.bytes.Bytes.new(), client: End { fd: .None }, service: End { fd: .None }, deadline: 0, age: 0 })
@@ -262,11 +288,14 @@ priv fn time_over(mut poll: std.sys.Poller, mut c: Conn, at: u64, patience: Pati
     close_end(mut poll, mut c.service)
     c.connecting = false
     not_reached(mut c.flow)
+    // Each address of a service gets its own time.
+    c.deadline = std.sys.Clock.now() + patience.connect * 1_000_000
     go_on(mut poll, mut c, at, false, patience)
 }
 
 /// Moves everything that can be moved without waiting, and then says what to wait for.
 priv fn go_on(mut poll: std.sys.Poller, mut c: Conn, at: u64, from_service: bool, patience: Patience) needs { Gate, Certificates, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let (tried, unread) = (c.flow.tried, waiting(c))
     if c.connecting {
         // An event of the visitor says nothing about the connection that is being made.
         if from_service { finish_connect(mut poll, mut c) }
@@ -291,17 +320,22 @@ priv fn go_on(mut poll: std.sys.Poller, mut c: Conn, at: u64, from_service: bool
         hang_up(mut poll, mut c)
         return
     }
-    if moved > 0 || c.flow.stage != before {
+    if moved > 0 { c.moved_at = std.sys.Clock.now() }
+    if moved > 0 || c.flow.stage != before || c.flow.tried != tried {
         let ms = match c.flow.stage {
             .Start => if c.flow.from_client.len() == 0 { patience.between } else { patience.start },
             .Connect => patience.connect,
+            // Nobody may be there any more.
+            .Passing if c.flow.client_ended => patience.between,
+            .Passing if !(c.flow.request_body is .None) && c.flow.to_service.len() == 0 => patience.upload,
             .Passing | .Tunnel => patience.silent,
             .Open => patience.start,
+            .Last if waiting(c) > 0 => patience.start,
             .Last | .Gone => patience.last,
         }
         let deadline = std.sys.Clock.now() + ms * 1_000_000
         // Sending a start slowly does not give more time.
-        if !(before == .Start && c.flow.stage == .Start && c.flow.from_client.len() > 0 && c.deadline < deadline) && !(before == c.flow.stage && (before == .Last || before == .Open)) { c.deadline = deadline }
+        if !(before == .Start && c.flow.stage == .Start && c.flow.from_client.len() > 0 && c.deadline < deadline) && !(before == c.flow.stage && (before == .Last && waiting(c) >= unread || before == .Open)) { c.deadline = deadline }
     }
     watch_conn(mut poll, mut c, at)
 }
@@ -322,8 +356,8 @@ priv fn move_bytes(mut poll: std.sys.Poller, mut c: Conn) -> u64 needs { Gate, C
         done += open_data(mut c)
     }
     if c.service.fd.is_some() && !c.flow.service_ended && c.flow.from_service.len() <= ROOM { done += read_end(c.service, mut c.flow.from_service, ROOM, mut c.flow.service_ended) }
-    // The visitor left, so nobody waits for the answer.
-    if c.flow.client_ended && (c.flow.stage == .Passing || c.flow.stage == .Connect) { c.flow.stage = .Gone }
+    // The visitor left in the middle of its request. After a whole one, it can still wait for the answer.
+    if c.flow.client_ended && c.flow.from_client.len() == 0 && !(c.flow.request_body is .None) && (c.flow.stage == .Passing || c.flow.stage == .Connect) { c.flow.stage = .Gone }
     advance(mut c.flow)
     if c.flow.release {
         c.flow.release = false

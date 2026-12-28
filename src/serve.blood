@@ -101,6 +101,8 @@ pub fn serve(options: ServeOptions) -> (u8, str) needs { Hub, Gate, Keeper, Cert
             let files = fork { watch_files() }
             let services = fork { watch_services() }
             let cluster = fork { watch_cluster(options.folders) }
+            // Whoever gets an answer can rely on the ports being open.
+            while !Hub.has_started() && !ended.is_set() { std.sys.Clock.sleep(std.time.millis(10)) }
             let tools = fork { accept_tools(socket, CALL_MS) }
             defer {
                 all.cancel()

@@ -77,7 +77,7 @@ def start():
         [PROGRAM, "serve", "--data", data, "--routes", routes, "--certificates", certificates, "--listen", "127.0.0.1",
          "--socket", sock, "--http", str(HTTP), "--https", str(HTTPS)], stdout=log, stderr=log)
     for _ in range(100):
-        if os.path.exists(sock):
+        if os.path.exists(sock) and raw(b'{"tool":"status"}\n').get("ok"):
             return program
         time.sleep(0.05)
     sys.exit("Nekyia did not start:\n" + open(os.path.join(folder, "log")).read())
@@ -225,7 +225,8 @@ try:
     program.terminate()
     program.wait(20)
     program = start()
-    check("saved routes work after a restart", get("n3.home.example")[0] == 200)
+    answer = get("n3.home.example")
+    check("saved routes work after a restart", answer[0] == 200, answer)
     check("a restart gives no new changes", agent.confirmed("expose", name="z.home.example", to=f"127.0.0.1:{SERVICE}").get("code") == "CHANGE_LIMIT_REACHED")
     check("the agent can always stop everything", agent.call("pause").get("changed"))
     check("the agent cannot change anything then", agent.confirmed("remove", route="photos.home.example").get("code") == "CHANGES_PAUSED")

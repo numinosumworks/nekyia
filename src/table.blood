@@ -223,6 +223,10 @@ priv fn resolve(world: World, route: Route, b: Backend) -> Choice {
     choice
 }
 
+priv fn is_loopback(ip: std.sys.IpAddr) -> bool {
+    if ip is .V4(v4) { v4.octets()[0] == 127 } else { ip.text() == "::1" }
+}
+
 /// Whether an address means this server itself or only its own cable. The cluster may not send
 /// traffic there, because programs listen there that trust everyone who can reach them.
 priv fn is_local(address: str) -> bool {

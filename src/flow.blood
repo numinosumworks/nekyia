@@ -127,7 +127,8 @@ priv fn start_sealed(mut f: Flow) -> bool needs { Gate } {
             return false
         }
         .NoName => {}
-        .Name(name) => f.name = std.text.lower(name),
+        // Outside ASCII, some letters become others in lower case.
+        .Name(name) => f.name = if std.bytes.of_str(name).any({ b => b > 127 }) { "?" } else { std.text.lower(name) },
     }
     let way: Way = if f.name.len() > 0 && !is_host_name(f.name) { .Fault { fault: Fault { status: 400, code: "NO_ROUTE", cause: "The name is not valid" } } } else { Gate.decide(Ask { address: f.address.clone(), port: f.port, protocol: .Tls, host: f.name.clone() }) }
     if way is .Pass { route, service, targets, .. } {
@@ -166,13 +167,15 @@ priv fn refuse_sealed(mut f: Flow) {
 }
 
 priv fn start_request(mut f: Flow) -> bool needs { Gate } {
+    // A visitor that does not read its answers gets no more of them.
+    if f.to_client.len() >= ROOM { return false }
     if f.from_client.len() == 0 {
-        if f.client_ended { f.stage = .Gone }
+        if f.client_ended { f.stage = .Last }
         return false
     }
     match read_request(f.from_client) {
         .More => {
-            if f.client_ended { f.stage = .Gone }
+            if f.client_ended { f.stage = .Last }
             false
         }
         .Bad { status, why } => {
@@ -395,6 +398,7 @@ priv fn pass(mut f: Flow) -> bool needs { Gate } {
 
 /// Reads the start of the answer. Returns whether there was one.
 priv fn start_answer(mut f: Flow) -> bool needs { Gate } {
+    if f.to_client.len() >= ROOM { return false }
     let .Some(r) = f.request.clone() else { return false }
     let bad = Fault { status: 502, code: "SERVICE_UNREACHABLE", cause: "The service closed the connection without an answer", route: f.route.clone(), service: f.service.clone() }
     match read_answer(f.from_service, r.method) {

@@ -28,7 +28,7 @@ This list was made before `src/` or the existing tests were opened. "Agent" mean
 
 ## What became of the list
 
-The tests are in `src/review_agent_tests.blood` (`blood test src/review_agent_tests.blood`) and `tools/review-agent.py` (`python3 tools/review-agent.py target/nekyia`). They ran on the reviewer's Mac on 29 December 2026. Tests that fail show faults that are not repaired yet, and must not be loosened.
+The tests are in `src/review_agent_tests.blood` (`blood test src/review_agent_tests.blood`) and `tools/review-agent.py` (`python3 tools/review-agent.py target/nekyia`). They ran on the reviewer's Mac on 29 December 2026. The results below are those before the repairs. Since then, all of them pass: see the end.
 
 - **`blood test`:** 13 tests, 4 pass and 9 fail.
 - **`tools/review-agent.py`:** 67 checks, 50 pass and 17 fail.
@@ -53,3 +53,11 @@ The tests are in `src/review_agent_tests.blood` (`blood test src/review_agent_te
 | 19 | Read in the code, and an existing test | No own test |
 
 Added while reading the code: "a name that means this server…" and `loop`, which fail.
+
+## After the repairs
+
+2026-12-29 · The agent that wrote the code
+
+Every fault that the tests show is repaired, and all 13 Blood tests and every check of `tools/review-agent.py` pass on the Mac. One check was made stricter: the script now also makes twenty routes with the longest path that is allowed.
+
+Two small remarks stay open: a preview tries the service for up to 2 seconds and other changes wait for that time, and refused commands of the owner are not in the log.

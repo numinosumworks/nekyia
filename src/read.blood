@@ -15,15 +15,41 @@ priv fn read_objects(mut world: World, text: str) fails { Damaged } {
     for i in 0..doc.doc_count() {
         let .Some(root) = doc.doc_root(i) else { continue }
         if doc.is_null(root) { continue }
-        let kind = text_at(doc, root, "kind")
+        let kind = visible(text_at(doc, root, "kind"))
         if kind.len() == 0 { fail Damaged { at: "document ${i + 1}", why: "it has no kind" } }
         let group = group_of(text_at(doc, root, "apiVersion"))
         if kind.ends_with("List") {
             let one: str = kind[..kind.len() - 4].clone()
-            for item in list_at(doc, root, "items") { read_object(mut world, doc, item, group, one)? }
+            for item in list_at(doc, root, "items") {
+                // In a plain `List`, as kubectl writes it, each object names its own kind.
+                if one == "" { read_object(mut world, doc, item, group_of(text_at(doc, item, "apiVersion")), visible(text_at(doc, item, "kind")))? } else { read_object(mut world, doc, item, group, one)? }
+            }
         } else {
             read_object(mut world, doc, root, group, kind)?
         }
+    }
+}
+
+/// Text that is shown later. Other characters could control a terminal, and no valid name has them.
+priv fn visible(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in text.chars() { out.push_byte(if c > 32 && c < 127 { c.to_u8() } else { '?' }) }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Fails when an object has a part that is not in `parts`, or a part in `lists` is no list. A
+/// misspelled condition would otherwise count as none, and open more than its author wanted.
+priv fn check_parts(doc: yaml.Doc, id: yaml.NodeId, parts: [str], lists: [str]) fails { Damaged } {
+    if doc.is_null(id) { return }
+    if doc.kind(id) != .Map { fail wrong("a part that must hold others does not") }
+    let next = doc.first_child(id)
+    while next is .Some(name) {
+        let .Some(value) = doc.next_child(id, name) else { break }
+        let key = doc.as_str(name) ?? ""
+        let is_list = lists.any { l => l == key }
+        if !is_list && !parts.any({ p => p == key }) { fail wrong("Nekyia does not know the part ${visible(shorten(key, 60))}") }
+        if is_list && doc.kind(value) != .Seq && !doc.is_null(value) { fail wrong("$key is not a list") }
+        next = doc.next_child(id, value)
     }
 }
 
@@ -130,10 +156,10 @@ priv fn port_at(doc: yaml.Doc, id: yaml.NodeId, key: str) -> Option<u16> fails {
 priv fn ref_at(doc: yaml.Doc, id: yaml.NodeId, group: str, kind: str) -> Ref {
     let given = text_at(doc, id, "kind")
     Ref {
-        group: if doc.get(id, "group").is_some() { text_at(doc, id, "group") } else { group.clone() },
-        kind: if given.len() == 0 { kind.clone() } else { given },
-        space: text_at(doc, id, "namespace"),
-        name: text_at(doc, id, "name"),
+        group: if doc.get(id, "group").is_some() { visible(text_at(doc, id, "group")) } else { group.clone() },
+        kind: if given.len() == 0 { kind.clone() } else { visible(given) },
+        space: visible(text_at(doc, id, "namespace")),
+        name: visible(text_at(doc, id, "name")),
     }
 }
 
@@ -154,7 +180,7 @@ priv fn read_gateway(doc: yaml.Doc, spec: Option<yaml.NodeId>, move meta: Meta) 
         let certificates: Vec<Ref> = []
         for ref in list_of(doc, tls, "certificateRefs") { certificates.push(ref_at(doc, ref, "", "Secret")) }
         listeners.push(Listener {
-            name: text_at(doc, one, "name"),
+            name: visible(text_at(doc, one, "name")),
             host,
             port,
             protocol: match text_at(doc, one, "protocol") { "HTTP" => .Some(.Http), "HTTPS" => .Some(.Https), "TLS" => .Some(.Tls), _ => .None },
@@ -186,9 +212,11 @@ priv fn read_from(doc: yaml.Doc, allowed: Option<yaml.NodeId>) -> From {
 }
 
 priv fn read_route(doc: yaml.Doc, spec: Option<yaml.NodeId>, move meta: Meta, tls: bool) -> Route fails { Damaged } {
+    if spec is .Some(at) { check_parts(doc, at, [], ["parentRefs", "hostnames", "rules"])? }
     let parents: Vec<Parent> = []
     for one in list_of(doc, spec, "parentRefs") {
-        parents.push(Parent { ref: ref_at(doc, one, "gateway.networking.k8s.io", "Gateway"), section: text_at(doc, one, "sectionName"), port: port_at(doc, one, "port")? })
+        check_parts(doc, one, ["group", "kind", "namespace", "name", "sectionName", "port"], [])?
+        parents.push(Parent { ref: ref_at(doc, one, "gateway.networking.k8s.io", "Gateway"), section: visible(text_at(doc, one, "sectionName")), port: port_at(doc, one, "port")? })
     }
     let hosts: Vec<str> = []
     if spec is .Some(at) {
@@ -197,8 +225,6 @@ priv fn read_route(doc: yaml.Doc, spec: Option<yaml.NodeId>, move meta: Meta, tl
             if !is_host_name(host) { fail wrong("spec.hostnames is not a valid host name") }
             hosts.push(host)
         }
-        // A list that is no list would otherwise mean every name.
-        if doc.get(at, "hostnames") is .Some(given) && doc.kind(given) != .Seq && !doc.is_null(given) { fail wrong("spec.hostnames is not a list") }
     }
     let rules: Vec<Rule> = []
     for one in list_of(doc, spec, "rules") { rules.push(read_rule(doc, one, tls)?) }
@@ -208,6 +234,7 @@ priv fn read_route(doc: yaml.Doc, spec: Option<yaml.NodeId>, move meta: Meta, tl
 
 priv fn read_rule(doc: yaml.Doc, id: yaml.NodeId, tls: bool) -> Rule fails { Damaged } {
     let rule = Rule { matches: [], backends: [] }
+    if tls { check_parts(doc, id, ["name"], ["backendRefs"])? } else { check_parts(doc, id, ["name", "timeouts", "retry", "sessionPersistence"], ["matches", "filters", "backendRefs"])? }
     for key in ["timeouts", "retry", "sessionPersistence"] {
         if doc.get(id, key).is_some() { rule.unsupported = key.clone() }
     }
@@ -217,6 +244,7 @@ priv fn read_rule(doc: yaml.Doc, id: yaml.NodeId, tls: bool) -> Rule fails { Dam
         for one in list_at(doc, id, "filters") { read_filter(doc, one, mut rule)? }
     }
     for one in list_at(doc, id, "backendRefs") {
+        check_parts(doc, one, ["group", "kind", "namespace", "name", "port", "weight"], ["filters"])?
         if list_at(doc, one, "filters").len() > 0 { rule.unsupported = "filters of one service" }
         let ref = ref_at(doc, one, "", "Service")
         if ref.name.len() == 0 { fail wrong("backendRefs.name is missing") }
@@ -232,9 +260,11 @@ priv fn read_rule(doc: yaml.Doc, id: yaml.NodeId, tls: bool) -> Rule fails { Dam
 }
 
 priv fn read_match(doc: yaml.Doc, id: yaml.NodeId, mut unsupported: str) -> Match fails { Damaged } {
+    check_parts(doc, id, ["path", "method"], ["headers", "queryParams"])?
     let found = Match { method: text_at(doc, id, "method") }
     if found.method.len() > 0 && !is_token(found.method) { fail wrong("method is not valid") }
     if doc.get(id, "path") is .Some(path) {
+        check_parts(doc, path, ["type", "value"], [])?
         match text_at(doc, path, "type") {
             "" | "PathPrefix" => {}
             "Exact" => found.exact = true,
@@ -244,7 +274,7 @@ priv fn read_match(doc: yaml.Doc, id: yaml.NodeId, mut unsupported: str) -> Matc
         if value.len() > 0 {
             if !value.starts_with("/") || !is_plain(value) || value.contains(" ") { fail wrong("path.value must start with / and hold no spaces") }
             let .Some(same) = plain_path(value) else { fail wrong("path.value may not hold . or .. as a part") }
-            found.path = same
+            found.path = as_sent(same)
         }
     }
     found.headers = read_pairs(doc, id, "headers", mut unsupported)?
@@ -257,6 +287,7 @@ priv fn read_match(doc: yaml.Doc, id: yaml.NodeId, mut unsupported: str) -> Matc
 priv fn read_pairs(doc: yaml.Doc, id: yaml.NodeId, key: str, mut unsupported: str) -> Vec<Header> fails { Damaged } {
     let found: Vec<Header> = []
     for one in list_at(doc, id, key) {
+        check_parts(doc, one, ["type", "name", "value"], [])?
         let kind = text_at(doc, one, "type")
         if kind.len() > 0 && kind != "Exact" { unsupported = "this type of $key" }
         let name = text_at(doc, one, "name")
@@ -267,15 +298,23 @@ priv fn read_pairs(doc: yaml.Doc, id: yaml.NodeId, key: str, mut unsupported: st
 }
 
 priv fn read_filter(doc: yaml.Doc, id: yaml.NodeId, mut rule: Rule) fails { Damaged } {
-    match text_at(doc, id, "type") {
-        "RequestHeaderModifier" => if doc.get(id, "requestHeaderModifier") is .Some(at) { rule.request.push(read_change(doc, at)?) },
-        "ResponseHeaderModifier" => if doc.get(id, "responseHeaderModifier") is .Some(at) { rule.answer.push(read_change(doc, at)?) },
-        "RequestRedirect" => if doc.get(id, "requestRedirect") is .Some(at) { rule.redirect = .Some(read_redirect(doc, at)?) },
-        other => rule.unsupported = "the filter $other",
+    let kind = text_at(doc, id, "type")
+    let part: str = match kind { "RequestHeaderModifier" => "requestHeaderModifier", "ResponseHeaderModifier" => "responseHeaderModifier", "RequestRedirect" => "requestRedirect", _ => "" }
+    if part == "" {
+        rule.unsupported = "the filter ${visible(kind)}"
+        return
+    }
+    check_parts(doc, id, ["type", part.clone()], [])?
+    let .Some(at) = doc.get(id, part) else { fail wrong("the filter $kind needs $part") }
+    match kind {
+        "RequestHeaderModifier" => rule.request.push(read_change(doc, at)?),
+        "ResponseHeaderModifier" => rule.answer.push(read_change(doc, at)?),
+        _ => rule.redirect = .Some(read_redirect(doc, at)?),
     }
 }
 
 priv fn read_change(doc: yaml.Doc, id: yaml.NodeId) -> HeaderChange fails { Damaged } {
+    check_parts(doc, id, [], ["set", "add", "remove"])?
     let change = HeaderChange { set: headers_at(doc, id, "set")?, add: headers_at(doc, id, "add")? }
     for one in list_at(doc, id, "remove") {
         let name = std.text.lower(doc.as_str(one) ?? "")
@@ -301,6 +340,7 @@ priv fn check_header(name: str, value: str) fails { Damaged } {
 }
 
 priv fn read_redirect(doc: yaml.Doc, id: yaml.NodeId) -> Redirect fails { Damaged } {
+    check_parts(doc, id, ["scheme", "hostname", "path", "port", "statusCode"], [])?
     let to = Redirect { scheme: text_at(doc, id, "scheme"), host: text_at(doc, id, "hostname"), port: port_at(doc, id, "port")? }
     if to.scheme != "" && to.scheme != "http" && to.scheme != "https" { fail wrong("requestRedirect.scheme is not http or https") }
     if to.host != "" && (!is_host_name(to.host) || to.host.starts_with("*")) { fail wrong("requestRedirect.hostname is not a valid host name") }
