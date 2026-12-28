@@ -26,3 +26,22 @@ This list was made from the design, the decision records, the rules and the assi
 18. **A damaged route file.** While running, a file is replaced by half a file, by an empty one, by one with deeply nested YAML and by one with invalid UTF-8. The last working routes stay in use, also after a restart.
 19. **A damaged certificate.** A certificate with another key, an expired one, one for another name, and an empty file leave the old one working. The key never appears in the output.
 20. **Hidden instructions.** A route whose name or label contains line breaks and commands does not add lines to the log.
+
+## Tests added after reading the code
+
+21. **Answers that nobody reads.** One visitor sends requests without end and never reads an answer. Memory does not grow.
+22. **Unfinished uploads.** 1024 uploads that never end do not stop another visitor.
+23. **A certificate from the future** is used as soon as its time has come, without a change to the file.
+24. **A certificate that was taken away** is no longer used.
+25. **Two files with the same name for a route.** The new file does not take away the routes that work.
+26. **A visitor that waits before it reads** gets the whole answer.
+27. **Unusual but common programs.** A service with a Latin-1 header, and a visitor that closes only its sending side.
+
+`src/review_traffic_tests.blood` also tests misspelled and misplaced parts of a route, and the list that `kubectl get -o yaml` writes.
+
+## How to run them
+
+- `blood test src/review_traffic_tests.blood`
+- `blood build nekyia.main -o target/nekyia`, then `python3 tools/review-traffic.py target/nekyia`. A number at the end, such as `22`, runs only that test.
+
+Some of these tests fail at commit 40b4aac, because they show faults. They must not be loosened. `tools/check.sh` therefore also fails on this branch. The findings went to the coordinator and not into this file, because security problems stay private.
