@@ -1,0 +1,133 @@
+namespace nekyia
+
+/// The status with which a request is refused, 0 when it is good, and 1 when it is not complete.
+priv fn refusal(text: str) -> u64 {
+    match read_request(text) { .Whole { .. } => 0, .More => 1, .Bad { status, .. } => status }
+}
+
+priv fn request(text: str) -> Request fails { NotFound } {
+    let .Whole { request, .. } = read_request(text) else { fail NotFound {} }
+    request
+}
+
+test "a usual request" {
+    let r = request("GET /a%20b?x=1 HTTP/1.1\r\nHost: Photos.Home.Example:8080\r\nX-A: 1 \r\nConnection: keep-alive\r\n\r\nrest")?
+    assert r.method == "GET" && r.path == "/a%20b" && r.query == "?x=1"
+    assert r.host == "photos.home.example" && r.host_text == "Photos.Home.Example:8080"
+    assert r.body is .None && r.keep_alive && !r.websocket
+    assert r.headers.len() == 1 && r.headers[0].name == "X-A" && r.headers[0].value == "1"
+}
+
+test "methods that Blood does not know pass" {
+    for method in ["PROPFIND", "MKCALENDAR", "REPORT", "PURGE"] { assert refusal("$method / HTTP/1.1\r\nHost: a\r\n\r\n") == 0 }
+}
+
+test "requests that can be read in two ways are refused" {
+    let good = "POST / HTTP/1.1\r\nHost: a.b\r\n"
+    assert refusal("${good}Content-Length: 3\r\n\r\nabc") == 0
+    for extra in [
+        "Content-Length: 3\r\nContent-Length: 3\r\n",
+        "Content-Length: 3\r\nContent-Length: 4\r\n",
+        "Content-Length: 3, 3\r\n",
+        "Content-Length: +3\r\n",
+        "Content-Length: 0x3\r\n",
+        "Content-Length: 3 3\r\n",
+        "Content-Length:\r\n",
+        "Content-Length: 99999999999999999999999\r\n",
+        "Content-Length: 3\r\nTransfer-Encoding: chunked\r\n",
+        "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n",
+        "Transfer-Encoding: xchunked\r\n",
+        "Transfer-Encoding: gzip, chunked\r\n",
+        "Transfer-Encoding: chunked, identity\r\n",
+        "Content-Length : 3\r\n",
+        " Content-Length: 3\r\n",
+        "X: a\r\n b\r\n",
+        "X: a\r\n\tb\r\n",
+        "X\r\n",
+        ": a\r\n",
+        "X: a\nY: b\r\n",
+        "X: a\rY: b\r\n",
+        "X: a\0b\r\n",
+        "X Y: a\r\n",
+        "Host: a.b\r\n",
+        "Host: c\r\n",
+    ] { assert refusal("$good$extra\r\n") >= 400 }
+}
+
+test "strange first lines are refused" {
+    for line in ["GET  / HTTP/1.1", "GET / HTTP/1.1 ", " GET / HTTP/1.1", "GET /", "GET / HTTP/2.0", "GET / http/1.1", "GET / HTTP/1.11", "GET a HTTP/1.1", "GET /a b HTTP/1.1", "GET /\t HTTP/1.1", "G@T / HTTP/1.1", "GET /# HTTP/1.1", "GET /ä HTTP/1.1", "CONNECT a:80 HTTP/1.1", "GET * HTTP/1.1", "GET ftp://a/ HTTP/1.1", ""] {
+        assert refusal("$line\r\nHost: a\r\n\r\n") >= 400
+    }
+    assert refusal("GET /../x HTTP/1.1\r\nHost: a\r\n\r\n") == 400
+}
+
+test "the name in the address must be the name in Host" {
+    assert refusal("GET http://a.b/x HTTP/1.1\r\nHost: a.b\r\n\r\n") == 0
+    assert request("GET http://a.b HTTP/1.1\r\nHost: a.b\r\n\r\n")?.path == "/"
+    assert request("GET http://a.b?q HTTP/1.1\r\nHost: a.b\r\n\r\n")?.query == "?q"
+    for (target, host) in [("http://a.b/x", "c.d"), ("http://a.b/", "a.b:81"), ("http://u@a.b/", "a.b"), ("http:///x", "a.b")] {
+        assert refusal("GET $target HTTP/1.1\r\nHost: $host\r\n\r\n") == 400
+    }
+}
+
+test "a request needs one good Host" {
+    for host in ["", "a b", "a,b", "a/b", "a@b", "a:b", "a:", "a:99999", "[::1", "a..b", ".a", "a.b.", "a\\b", "*.b"] { assert refusal("GET / HTTP/1.1\r\nHost: $host\r\n\r\n") == 400 }
+    assert refusal("GET / HTTP/1.1\r\n\r\n") == 400
+    assert refusal("GET / HTTP/1.0\r\n\r\n") == 400
+    assert refusal("GET / HTTP/1.1\r\nHost: [::1]:80\r\n\r\n") == 0
+    assert refusal("GET / HTTP/1.1\r\nHost: my_nas\r\n\r\n") == 0
+}
+
+test "a start that is too large is refused, and an incomplete one waits" {
+    assert refusal("GET / HTTP/1.1\r\nHost: a\r\n") == 1
+    assert refusal("GET / HTTP/1.1\r\nHost: a\r\nX: ${std.text.repeat("a", 40000)}") == 431
+    assert refusal("GET / HTTP/1.1\nHost: a\n") == 400
+}
+
+test "only a WebSocket may change the protocol" {
+    let start = "GET / HTTP/1.1\r\nHost: a\r\n"
+    assert request("${start}Connection: keep-alive, Upgrade\r\nUpgrade: WebSocket\r\n\r\n")?.websocket
+    assert !request("${start}Connection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: x\r\n\r\n")?.websocket
+    assert !request("${start}Upgrade: websocket\r\n\r\n")?.websocket
+    assert refusal("POST / HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nContent-Length: 1\r\n\r\n") == 400
+}
+
+test "the service gets a request without what only concerns the connection" {
+    let r = request("POST /x?y HTTP/1.1\r\nHost: a.b\r\nConnection: close, X-Hop\r\nX-Hop: 1\r\nKeep-Alive: 5\r\nTE: trailers\r\nProxy-Connection: x\r\nX-Forwarded-For: 1.2.3.4\r\nx-real-ip: 1.2.3.4\r\nForwarded: for=1\r\nX-Forwarded-Proto: https\r\nX-Keep: 1\r\nUpgrade: h2c\r\nTransfer-Encoding: chunked\r\n\r\n")?
+    let out = std.bytes.Bytes.new()
+    write_request(mut out, r, [HeaderChange { set: [Header { name: "x-keep", value: "2" }], add: [Header { name: "X-New", value: "3" }] }], false)
+    assert out.to_str()? == "POST /x?y HTTP/1.1\r\nHost: a.b\r\nx-keep: 2\r\nX-New: 3\r\nX-Forwarded-Host: a.b\r\nX-Forwarded-Proto: http\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+}
+
+test "changes to headers are done in order" {
+    let headers: Vec<Header> = [Header { name: "A", value: "1" }, Header { name: "a", value: "2" }, Header { name: "B", value: "3" }]
+    change_headers(mut headers, [HeaderChange { set: [Header { name: "a", value: "x" }], add: [Header { name: "B", value: "4" }], remove: ["c"] }])
+    assert [("${h.name}=${h.value}") for h in headers] == ["B=3", "a=x", "B=4"]
+}
+
+priv fn answer_of(text: str, method: str) -> Answer fails { NotFound } {
+    let .Whole { answer, .. } = read_answer(text, method) else { fail NotFound {} }
+    answer
+}
+
+test "answers say how long their data is" {
+    assert answer_of("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n", "GET")?.body is .Length(5)
+    assert answer_of("HTTP/1.0 200 OK\r\n\r\n", "GET")?.body is .UntilEnd
+    assert answer_of("HTTP/1.1 200\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n", "GET")?.body is .Chunked { .. }
+    assert answer_of("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n", "HEAD")?.body is .None
+    assert answer_of("HTTP/1.1 304 Not Modified\r\nContent-Length: 5\r\n\r\n", "GET")?.body is .None
+    assert answer_of("HTTP/1.1 204 No Content\r\n\r\n", "GET")?.body is .None
+    for bad in ["HTTP/1.1 20 OK\r\n\r\n", "HTTP/2 200 OK\r\n\r\n", "hello\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n", "HTTP/1.1 200 OK\r\nX : 1\r\n\r\n", "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n"] {
+        assert read_answer(bad, "GET") is .Bad
+    }
+}
+
+test "an answer is written for the visitor" {
+    let a = answer_of("HTTP/1.1 200 Fine\r\nServer: x\r\nConnection: keep-alive\r\nKeep-Alive: 1\r\nTransfer-Encoding: chunked\r\n\r\n", "GET")?
+    let out = std.bytes.Bytes.new()
+    write_answer(mut out, a, [], "GET", false, true)
+    assert out.to_str()? == "HTTP/1.1 200 Fine\r\nServer: x\r\nTransfer-Encoding: chunked\r\n\r\n"
+    out.clear()
+    write_answer(mut out, a, [], "GET", true, false)
+    assert out.to_str()? == "HTTP/1.1 200 Fine\r\nServer: x\r\nConnection: close\r\n\r\n"
+}

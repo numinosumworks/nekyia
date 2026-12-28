@@ -10,9 +10,9 @@ Read [the assignment](first-version.md) first, then continue from "Next".
 | Step | What | State |
 |---|---|---|
 | 0 | Set up | done |
-| 1 | Throwaway test, results in `docs/proof.md` | busy |
+| 1 | Throwaway test, results in `docs/proof.md` | done |
 | 2 | Routes and boundary, without a network | busy |
-| 3 | Traffic | open |
+| 3 | Traffic | busy |
 | 4 | Encryption | open |
 | 5 | Agent interface | open |
 | 6 | Kubernetes | open |
@@ -51,8 +51,8 @@ The list from [the design](../design.md). A box is ticked only after the command
 
 ## Blocked
 
-Nothing yet.
+- **The throwaway program is still there** (`proof/` and `.github/workflows/proof.yml`): a safety hook on the Mac refused its removal, so it was not tried again. Nothing depends on it, and the owner can delete both.
 
 ## Next
 
-Read the result of the workflow `proof`, write `docs/proof.md`, then go on with [step 2](step-2-routes-and-boundary.md).
+Go on with [step 3](step-3-traffic.md): `src/flow.blood` and `src/traffic.blood`. Read the review of step 2 when it arrives.

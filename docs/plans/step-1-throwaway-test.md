@@ -13,8 +13,8 @@
 - [x] The name in the first message of TLS: tests for messages that are cut or strange, then the code
 - [x] The program, and `proof/run.py` with its own services, a WebSocket client and checksums
 - [x] A small run on the Mac: 0.3 GB and 5 seconds
-- [ ] The full run on GitHub, x86-64 and arm64: 10 GB down, 10 GB up, a WebSocket for 600 seconds, the name
-- [ ] `docs/proof.md`
+- [x] The full run on GitHub, x86-64 and arm64: 10 GB down, 10 GB up, a WebSocket for 600 seconds, the name
+- [x] `docs/proof.md`
 
 ## End check
 

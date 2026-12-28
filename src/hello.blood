@@ -1,0 +1,65 @@
+namespace nekyia
+
+/// What the start of a connection says.
+@derive(std.Eq, std.Show)
+pub enum Hello { Name(str), NoName, More, Broken }
+
+/// Reads the name of the wanted server from the first message of an encrypted connection
+/// (RFC 8446 section 4.1.2 and RFC 6066 section 3), without opening anything.
+priv fn read_hello(rx: [u8]) -> Hello {
+    // The message can be spread over several records.
+    let msg = std.bytes.Bytes.new()
+    let at: u64 = 0
+    loop {
+        if msg.len() >= 4 && msg.len() >= 4 + be24(msg.view_of(), 1) { break }
+        if rx.len() < at + 5 { return .More }
+        if rx[at] != 22 || rx[at + 1] != 3 { return .Broken }
+        let len = be16(rx, at + 3)
+        if len == 0 || len > 16384 { return .Broken }
+        if rx.len() < at + 5 + len { return .More }
+        msg.push_bytes(rx[at + 5..at + 5 + len])
+        if msg.view_of()[0] != 1 || msg.len() > 65536 { return .Broken }
+        at += 5 + len
+    }
+    let end = 4 + be24(msg.view_of(), 1)
+    name_in(msg.view_of()[4..end]) ?? .Broken
+}
+
+@derive(Copy)
+priv struct Short {}
+
+priv fn be16(b: [u8], at: u64) -> u64 { b[at].to_u64() * 256 + b[at + 1].to_u64() }
+priv fn be24(b: [u8], at: u64) -> u64 { b[at].to_u64() * 65536 + be16(b, at + 1) }
+
+/// The start of the next field after one with a length of `width` bytes.
+priv fn skip(b: [u8], at: u64, width: u64) -> u64 fails { Short } {
+    if at + width > b.len() { fail Short {} }
+    let len = if width == 1 { b[at].to_u64() } else { be16(b, at) }
+    if at + width + len > b.len() { fail Short {} }
+    at + width + len
+}
+
+priv fn name_in(b: [u8]) -> Hello fails { Short } {
+    if b.len() < 34 { fail Short {} }
+    let at = skip(b, 34, 1)?
+    at = skip(b, at, 2)?
+    at = skip(b, at, 1)?
+    if at == b.len() { return .NoName }
+    if skip(b, at, 2)? != b.len() { fail Short {} }
+    at += 2
+    while at < b.len() {
+        if at + 4 > b.len() { fail Short {} }
+        let kind = be16(b, at)
+        let next = skip(b, at + 2, 2)?
+        if kind == 0 {
+            let x = b[at + 4..next]
+            if x.len() < 5 || be16(x, 0) != x.len() - 2 || x[2] != 0 || be16(x, 3) != x.len() - 5 { fail Short {} }
+            return match try std.text.from_utf8_slice(x[5..x.len()]) {
+                .Ok(name) => .Name(name),
+                .Err(_) => .Broken,
+            }
+        }
+        at = next
+    }
+    .NoName
+}
