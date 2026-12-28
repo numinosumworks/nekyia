@@ -9,9 +9,9 @@ Read [the assignment](first-version.md) first, then continue from "Next".
 
 | Step | What | State |
 |---|---|---|
-| 0 | Set up | busy |
-| 1 | Throwaway test, results in `docs/proof.md` | open |
-| 2 | Routes and boundary, without a network | open |
+| 0 | Set up | done |
+| 1 | Throwaway test, results in `docs/proof.md` | busy |
+| 2 | Routes and boundary, without a network | busy |
 | 3 | Traffic | open |
 | 4 | Encryption | open |
 | 5 | Agent interface | open |
@@ -55,4 +55,4 @@ Nothing yet.
 
 ## Next
 
-Finish step 0: look at the first run of the checks on GitHub.
+Read the result of the workflow `proof`, write `docs/proof.md`, then go on with [step 2](step-2-routes-and-boundary.md).

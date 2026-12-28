@@ -1,0 +1,69 @@
+namespace nekyia
+
+/// Whether `s` can be the name of a header or a method.
+priv fn is_token(s: [u8]) -> bool {
+    if s.len() == 0 { return false }
+    for i in 0..s.len() {
+        let c = s[i]
+        if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' { continue }
+        if !(c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == '\'' || c == '*' || c == '+' || c == '-' || c == '.' || c == '^' || c == '_' || c == '`' || c == '|' || c == '~') { return false }
+    }
+    true
+}
+
+/// Whether `s` holds no control characters. A tab is allowed inside a header.
+priv fn is_plain(s: [u8]) -> bool {
+    for i in 0..s.len() { if s[i] < ' ' && s[i] != '\t' || s[i] == 127 { return false } }
+    true
+}
+
+priv fn hex_value(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10) }
+    .None
+}
+
+/// The one form in which Nekyia compares paths, or `.None` when a service could read the path as
+/// another one: a broken `%`, or `.` or `..` as a part, also when it is written as `%2e` or stands
+/// behind `%2f` or `\`. In the result, letters, digits and `-._~` are never written with `%`, and
+/// there is only one `/` at a time.
+priv fn plain_path(path: str) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(path.len())
+    let part = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < path.len() {
+        let c = path.byte(i)
+        let coded = c == '%'
+        if coded {
+            if i + 2 >= path.len() { return .None }
+            let .Some(high) = hex_value(path.byte(i + 1)) else { return .None }
+            let .Some(low) = hex_value(path.byte(i + 2)) else { return .None }
+            c = high * 16 + low
+            i += 2
+        }
+        i += 1
+        if c == 0 { return .None }
+        if c == '/' || c == '\\' {
+            if is_dots(part) { return .None }
+            part.clear()
+        } else {
+            part.push_byte(c)
+        }
+        let safe = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '.' || c == '_' || c == '~'
+        if coded && !safe {
+            out.push_str(std.text.upper(path[i - 3..i]))
+        } else if c != '/' || out.len() == 0 || out.view_of()[out.len() - 1] != '/' {
+            out.push_byte(c)
+        }
+    }
+    if is_dots(part) { return .None }
+    .Some(out.to_str() ?? "")
+}
+
+/// Whether `part` is `.` or `..`. Some services drop what follows a `;`.
+priv fn is_dots(part: std.bytes.Bytes) -> bool {
+    let end: u64 = 0
+    while end < part.len() && part.view_of()[end] == '.' { end += 1 }
+    (end == 1 || end == 2) && (end == part.len() || part.view_of()[end] == ';')
+}

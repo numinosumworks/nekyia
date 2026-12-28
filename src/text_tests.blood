@@ -1,0 +1,18 @@
+namespace nekyia
+
+test "a path is compared in one form" {
+    for (given, same) in [("/", "/"), ("/a/b", "/a/b"), ("/%61dmin", "/admin"), ("//a///b", "/a/b"), ("/a%2fb", "/a%2Fb"), ("/a%20b", "/a%20b"), ("/.well-known/x", "/.well-known/x"), ("/a...b/...", "/a...b/..."), ("/a;v=1", "/a;v=1"), ("/%7Eme", "/~me"), ("/a/", "/a/")] {
+        assert plain_path(given) == .Some(same.clone())
+    }
+}
+
+test "a path that a service could read as another one has no form" {
+    for bad in ["/..", "/.", "/a/../b", "/a/./b", "/a/%2e%2e/b", "/a/.%2E", "/a%2f..%2fb", "/a\\..\\b", "/a%5c../b", "/%", "/%4", "/%zz", "/a%00b", "/a/..;/b", "/.;x"] {
+        assert plain_path(bad) is .None
+    }
+}
+
+test "tokens and plain text" {
+    assert is_token("X-App") && !is_token("") && !is_token("a b") && !is_token("a:") && !is_token("a\n") && !is_token("ä")
+    assert is_plain("a\tb ä") && !is_plain("a\r\nb") && !is_plain("a\0b")
+}

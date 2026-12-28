@@ -1,0 +1,36 @@
+namespace nekyia
+
+/// Whether `name` is a host name as the Gateway API writes it: lower case, without a port, and
+/// with `*.` only at the start.
+priv fn is_host_name(name: str) -> bool {
+    let rest: view str = if name.starts_with("*.") { name[2..] } else { name }
+    if rest.len() == 0 || rest.len() > 253 { return false }
+    let start: u64 = 0
+    for i in 0..rest.len() + 1 {
+        if i < rest.len() && rest.byte(i) != '.' {
+            let c = rest.byte(i)
+            if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') { return false }
+            continue
+        }
+        if i == start || i - start > 63 || rest.byte(start) == '-' || rest.byte(i - 1) == '-' { return false }
+        start = i + 1
+    }
+    true
+}
+
+/// Whether `pattern` fits `host`. An empty pattern fits every host, and `*.a.b` fits every name
+/// that ends in `.a.b`.
+priv fn fits_host(pattern: str, host: str) -> bool {
+    if pattern.len() == 0 { return true }
+    if pattern.starts_with("*.") { return host.len() > pattern.len() - 1 && host.ends_with(pattern[1..]) }
+    pattern == host
+}
+
+/// The names that fit both patterns, as one pattern, or `.None` when no name does.
+priv fn common_names(a: str, b: str) -> Option<str> {
+    if a == b || a.len() == 0 { return .Some(b.clone()) }
+    if b.len() == 0 { return .Some(a.clone()) }
+    if a.starts_with("*.") && b.ends_with(a[1..]) && b.len() >= a.len() { return .Some(b.clone()) }
+    if b.starts_with("*.") && a.ends_with(b[1..]) && a.len() >= b.len() { return .Some(a.clone()) }
+    .None
+}

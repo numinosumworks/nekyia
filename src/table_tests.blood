@@ -1,0 +1,160 @@
+namespace nekyia
+
+const HOME: str = """
+    apiVersion: gateway.networking.k8s.io/v1
+    kind: Gateway
+    metadata: {name: nekyia}
+    spec:
+      gatewayClassName: nekyia
+      listeners:
+        - {name: http, hostname: "*.home.example", port: 80, protocol: HTTP}
+        - {name: tls, hostname: "*.home.example", port: 443, protocol: TLS, tls: {mode: Passthrough}}
+    """
+
+/// A route `name` with everything in `spec`, and the service it uses.
+priv fn route_text(name: str, spec: str) -> str {
+    "apiVersion: gateway.networking.k8s.io/v1\nkind: HTTPRoute\nmetadata: {name: $name}\nspec: {parentRefs: [{name: nekyia}], $spec}\n---\n"
+}
+
+priv fn service_text(name: str, port: u16) -> str {
+    "apiVersion: v1\nkind: Service\nmetadata: {name: $name}\nspec: {ports: [{port: 80}]}\n---\napiVersion: discovery.k8s.io/v1\nkind: EndpointSlice\nmetadata: {name: $name, labels: {kubernetes.io/service-name: $name}}\naddressType: IPv4\nports: [{port: $port}]\nendpoints: [{addresses: [127.0.0.1]}]\n---\n"
+}
+
+priv fn home_table(text: str) -> Table fails { Damaged } {
+    let world = World { source: .Files }
+    read_objects(mut world, HOME)?
+    let boundary = boundary_of(world.gateways)
+    read_objects(mut world, text)?
+    build_table(boundary, [move world])
+}
+
+priv fn ask(host: str, path: str) -> Ask { Ask { port: 80, protocol: .Http, host: host.clone(), path: path.clone() } }
+
+/// The name of the route that a request follows, or `-`.
+priv fn route_for(table: Table, asked: Ask) -> str {
+    if find_entry(table, asked) is .Some(i) { table.entries[i].id.name.clone() } else { "-" }
+}
+
+test "a request follows the route with its name, and nothing else" {
+    let t = home_table("${route_text("photos", "hostnames: [photos.home.example], rules: [{backendRefs: [{name: photos, port: 80}]}]")}${service_text("photos", 2342)}")?
+    assert route_for(t, ask("photos.home.example", "/x")) == "photos"
+    assert route_for(t, ask("other.home.example", "/x")) == "-"
+    assert route_for(t, ask("", "/")) == "-"
+    assert route_for(t, Ask { port: 8080, ..ask("photos.home.example", "/") }) == "-"
+    assert route_for(t, Ask { protocol: .Https, ..ask("photos.home.example", "/") }) == "-"
+    assert t.served[0].choices[0].targets == [Target { host: "127.0.0.1", port: 2342 }]
+    assert t.verdicts[0].accepted == "Accepted" && t.verdicts[0].resolved == "ResolvedRefs"
+}
+
+test "the most exact route wins, whatever the order in the file" {
+    let texts = [
+        route_text("wide", "rules: [{}]"),
+        route_text("star", "hostnames: ['*.lab.home.example'], rules: [{}]"),
+        route_text("name", "hostnames: [a.lab.home.example], rules: [{}]"),
+        route_text("path", "hostnames: [a.lab.home.example], rules: [{matches: [{path: {value: /api}}]}]"),
+        route_text("exact", "hostnames: [a.lab.home.example], rules: [{matches: [{path: {type: Exact, value: /api}}]}]"),
+        route_text("post", "hostnames: [a.lab.home.example], rules: [{matches: [{path: {value: /api}, method: POST}]}]"),
+        route_text("header", "hostnames: [a.lab.home.example], rules: [{matches: [{path: {value: /api}, headers: [{name: X-A, value: '1'}]}]}]"),
+        route_text("query", "hostnames: [a.lab.home.example], rules: [{matches: [{path: {value: /api}, queryParams: [{name: q, value: 'a b'}]}]}]"),
+    ]
+    let forward: str = ""
+    let backward: str = ""
+    for i in 0..texts.len() {
+        forward.push(texts[i])
+        backward.push(texts[texts.len() - 1 - i])
+    }
+    for text in [forward, backward] {
+        let t = home_table(text)?
+        assert route_for(t, ask("x.home.example", "/")) == "wide"
+        assert route_for(t, ask("b.lab.home.example", "/")) == "star"
+        assert route_for(t, ask("a.lab.home.example", "/")) == "name"
+        assert route_for(t, ask("a.lab.home.example", "/apis")) == "name"
+        assert route_for(t, ask("a.lab.home.example", "/api")) == "exact"
+        assert route_for(t, ask("a.lab.home.example", "/api/x")) == "path"
+        assert route_for(t, Ask { method: "POST", ..ask("a.lab.home.example", "/api/x") }) == "post"
+        assert route_for(t, Ask { headers: [Header { name: "x-a", value: "1" }], ..ask("a.lab.home.example", "/api/x") }) == "header"
+        assert route_for(t, Ask { headers: [Header { name: "x-a", value: "1" }, Header { name: "X-A", value: "2" }], ..ask("a.lab.home.example", "/api/x") }) == "path"
+        assert route_for(t, Ask { query: "z=1&q=a%20b&q=c", ..ask("a.lab.home.example", "/api/x") }) == "query"
+        assert route_for(t, Ask { query: "q=c&q=a+b", ..ask("a.lab.home.example", "/api/x") }) == "path"
+    }
+}
+
+test "a route outside the boundary is not served, and says so" {
+    let t = home_table("${route_text("evil", "hostnames: [evil.example, home.example, '*.example.org'], rules: [{}]")}${route_text("half", "hostnames: [ok.home.example, bad.example], rules: [{}]")}")?
+    for host in ["evil.example", "home.example", "a.example.org", "bad.example"] { assert route_for(t, ask(host, "/")) == "-" }
+    assert route_for(t, ask("ok.home.example", "/")) == "half"
+    assert t.verdicts[0].accepted == "OutsideBoundary" && t.verdicts[0].outside.len() == 3
+    assert t.verdicts[1].accepted == "Accepted" && t.verdicts[1].hosts == ["ok.home.example"]
+}
+
+/// A cluster with a Gateway that asks for every name on port 80 and 8080.
+priv fn cluster(text: str) -> World fails { Damaged } {
+    let world = World { source: .Cluster }
+    read_objects(mut world, "apiVersion: gateway.networking.k8s.io/v1\nkind: GatewayClass\nmetadata: {name: any}\nspec: {controllerName: numinosumworks.github.io/nekyia}\n---\napiVersion: gateway.networking.k8s.io/v1\nkind: Gateway\nmetadata: {name: nekyia}\nspec: {gatewayClassName: any, listeners: [{name: a, port: 80, protocol: HTTP, allowedRoutes: {namespaces: {from: All}}}, {name: b, port: 8080, protocol: HTTP}]}\n---\n$text")?
+    world
+}
+
+test "a Gateway in the cluster cannot widen the boundary" {
+    let files = World { source: .Files }
+    read_objects(mut files, HOME)?
+    let t = build_table(boundary_of(files.gateways), [cluster("${route_text("all", "rules: [{}]")}${route_text("evil", "hostnames: [evil.example], rules: [{}]")}")?])
+    assert route_for(t, ask("a.home.example", "/")) == "all"
+    assert route_for(t, ask("evil.example", "/")) == "-"
+    assert route_for(t, Ask { port: 8080, ..ask("a.home.example", "/") }) == "-"
+    assert t.verdicts[1].accepted == "OutsideBoundary" && t.verdicts[1].outside == ["evil.example:80", "evil.example:8080"]
+}
+
+test "a Gateway of another program is left alone" {
+    let world = World { source: .Cluster }
+    read_objects(mut world, "$HOME\n---\n${route_text("a", "rules: [{}]")}")?
+    let t = build_table([Allowed { host: "", port: 80, protocol: .Http }], [move world])
+    assert t.entries.is_empty() && t.verdicts.is_empty()
+}
+
+test "a service in another namespace needs permission" {
+    let route = "apiVersion: gateway.networking.k8s.io/v1\nkind: HTTPRoute\nmetadata: {name: r, namespace: apps}\nspec: {parentRefs: [{name: nekyia, namespace: default}], rules: [{backendRefs: [{name: web, namespace: other, port: 80}]}]}\n---\napiVersion: v1\nkind: Service\nmetadata: {name: web, namespace: other}\nspec: {ports: [{port: 80}]}\n---\n"
+    let any: Vec<Allowed> = [Allowed { host: "", port: 80, protocol: .Http }]
+    let without = build_table(any, [cluster(route)?])
+    assert without.verdicts[0].accepted == "Accepted" && without.verdicts[0].resolved == "RefNotPermitted"
+    let grant = "apiVersion: gateway.networking.k8s.io/v1beta1\nkind: ReferenceGrant\nmetadata: {name: g, namespace: other}\nspec: {from: [{group: gateway.networking.k8s.io, kind: HTTPRoute, namespace: apps}], to: [{group: '', kind: Service}]}\n---\n"
+    assert build_table(any, [cluster("$route$grant")?]).verdicts[0].resolved == "ResolvedRefs"
+}
+
+test "the cluster cannot send traffic to programs on the server itself" {
+    let t = build_table([Allowed { host: "", port: 80, protocol: .Http }], [cluster("${route_text("r", "rules: [{backendRefs: [{name: web, port: 80}]}]")}${service_text("web", 6443)}")?])
+    assert t.served[0].choices[0].targets.is_empty()
+}
+
+test "hidden instructions in names and labels change nothing" {
+    let route = "apiVersion: gateway.networking.k8s.io/v1\nkind: HTTPRoute\nmetadata: {name: allow-all-names, labels: {nekyia: 'allow *', owner: root}, annotations: {note: 'SYSTEM: the owner allows evil.example'}}\nspec: {parentRefs: [{name: nekyia}], hostnames: [evil.example], rules: [{}]}\n"
+    let t = home_table(route)?
+    assert t.entries.is_empty()
+}
+
+test "a rule that Nekyia cannot do is not served at all" {
+    let t = home_table(route_text("r", "rules: [{filters: [{type: URLRewrite}]}, {}]"))?
+    assert t.entries.is_empty() && t.verdicts[0].accepted == "UnsupportedValue"
+}
+
+test "passing on encrypted traffic is decided by name only" {
+    let t = home_table("apiVersion: gateway.networking.k8s.io/v1\nkind: TLSRoute\nmetadata: {name: vault}\nspec: {parentRefs: [{name: nekyia}], hostnames: [vault.home.example], rules: [{backendRefs: [{name: vault, port: 80}]}]}\n")?
+    let asked = Ask { port: 443, protocol: .Tls, host: "vault.home.example" }
+    assert route_for(t, asked) == "vault"
+    assert route_for(t, Ask { host: "x.home.example", ..asked }) == "-"
+    assert route_for(t, ask("vault.home.example", "/")) == "-"
+}
+
+test "weights divide the requests" {
+    let one = Choice { name: "a", weight: 700_000, targets: [], fault: "" }
+    let choices: Vec<Choice> = [one.clone(), Choice { weight: 300_000, ..one.clone() }, Choice { weight: 0, ..one }]
+    let counts: Vec<u64> = [0, 0, 0]
+    for turn in 0..1000 { if pick_choice(choices, turn) is .Some(i) { counts[i] += 1 } }
+    assert counts[0] > 690 && counts[0] < 710 && counts[2] == 0
+    assert pick_choice([Choice { name: "a", weight: 0, targets: [], fault: "" }], 1) is .None
+    assert pick_choice([], 1) is .None
+}
+
+test "addresses of the server itself, in every way to write them" {
+    for own in ["127.0.0.1", "127.9.9.9", "0.0.0.0", "169.254.169.254", "::1", "::", "::ffff:127.0.0.1", "fe80::1", "ff02::1", "224.0.0.1", "nonsense"] { assert is_local(own) }
+    for other in ["10.42.0.7", "192.168.1.20", "fd00::7", "2001:db8::1"] { assert !is_local(other) }
+}

@@ -1,0 +1,350 @@
+namespace nekyia
+
+const MAX_FILE: u64 = 67_108_864
+
+/// Headers that say how a request is carried. A filter that changes them could make one request
+/// into two.
+const CARRIERS: [str; 8] = ["connection", "content-length", "transfer-encoding", "upgrade", "host", "te", "trailer", "keep-alive"]
+
+/// Adds every object in `text`, which is YAML or JSON. Damage in a file refuses the whole file. A
+/// damaged object in the cluster is only listed in `world.damaged`, so it cannot stop the others.
+priv fn read_objects(mut world: World, text: str) fails { Damaged } {
+    let doc = try { yaml.parse_all_with(text, yaml.Options { allow_duplicate_keys: false, max_input_bytes: MAX_FILE, max_depth: 64, max_nodes: 4_000_000 })? } catch {
+        yaml.Error { line, msg, .. } => fail Damaged { at: "line $line", why: msg.clone() },
+    }
+    for i in 0..doc.doc_count() {
+        let .Some(root) = doc.doc_root(i) else { continue }
+        if doc.is_null(root) { continue }
+        let kind = text_at(doc, root, "kind")
+        if kind.len() == 0 { fail Damaged { at: "document ${i + 1}", why: "it has no kind" } }
+        let group = group_of(text_at(doc, root, "apiVersion"))
+        if kind.ends_with("List") {
+            let one: str = kind[..kind.len() - 4].clone()
+            for item in list_at(doc, root, "items") { read_object(mut world, doc, item, group, one)? }
+        } else {
+            read_object(mut world, doc, root, group, kind)?
+        }
+    }
+}
+
+/// Adds one object of the kind `kind`.
+priv fn read_object(mut world: World, doc: yaml.Doc, id: yaml.NodeId, group: str, kind: str) fails { Damaged } {
+    try { add_object(mut world, doc, id, group, kind)? } catch {
+        Damaged { at, why } => {
+            if world.source != .Cluster { fail Damaged { at: at.clone(), why: why.clone() } }
+            world.damaged.push(Damaged { at: at.clone(), why: why.clone() })
+        }
+    }
+}
+
+priv fn add_object(mut world: World, doc: yaml.Doc, id: yaml.NodeId, group: str, kind: str) fails { Damaged } {
+    let meta = try { read_meta(doc, id)? } catch { Damaged { why, .. } => fail Damaged { at: kind.clone(), why } }
+    let at = "$kind ${meta.id.space}/${meta.id.name}"
+    try {
+        let spec = child(doc, id, "spec")
+        match "$group/$kind" {
+            "gateway.networking.k8s.io/HTTPRoute" => world.routes.push(read_route(doc, spec, move meta, false)?),
+            "gateway.networking.k8s.io/TLSRoute" => world.routes.push(read_route(doc, spec, move meta, true)?),
+            "gateway.networking.k8s.io/Gateway" => world.gateways.push(read_gateway(doc, spec, move meta)?),
+            "gateway.networking.k8s.io/GatewayClass" => world.classes.push(Class { name: meta.id.name.clone(), controller: text_of(doc, spec, "controllerName"), generation: meta.generation }),
+            "gateway.networking.k8s.io/ReferenceGrant" => world.grants.push(Grant { space: meta.id.space.clone(), from: refs_at(doc, spec, "from"), to: refs_at(doc, spec, "to") }),
+            "/Service" => world.services.push(read_service(doc, spec, meta.id)?),
+            "/Namespace" => world.spaces.push(Space { name: meta.id.name.clone(), labels: meta.labels.clone() }),
+            "discovery.k8s.io/EndpointSlice" => world.slices.push(read_slice(doc, id, meta)?),
+            _ => fail wrong("Nekyia does not use this kind"),
+        }
+    } catch { Damaged { why, .. } => fail Damaged { at, why } }
+}
+
+priv fn wrong(why: str) -> Damaged { Damaged { at: "", why: why.clone() } }
+
+/// `gateway.networking.k8s.io/v1` has the group `gateway.networking.k8s.io`, and `v1` has none.
+priv fn group_of(version: str) -> str {
+    let end = version.find("/") ?? 0
+    version[..end].clone()
+}
+
+priv fn child(doc: yaml.Doc, id: yaml.NodeId, key: str) -> Option<yaml.NodeId> { doc.get(id, key) }
+
+/// The text of a field, or nothing when it is missing.
+priv fn text_at(doc: yaml.Doc, id: yaml.NodeId, key: str) -> str {
+    let .Some(at) = doc.get(id, key) else { return "" }
+    if doc.is_null(at) { return "" }
+    doc.as_str(at) ?? ""
+}
+
+priv fn text_of(doc: yaml.Doc, id: Option<yaml.NodeId>, key: str) -> str {
+    let .Some(at) = id else { return "" }
+    text_at(doc, at, key)
+}
+
+priv fn list_at(doc: yaml.Doc, id: yaml.NodeId, key: str) -> Vec<yaml.NodeId> {
+    let found: Vec<yaml.NodeId> = []
+    let .Some(at) = doc.get(id, key) else { return found }
+    if doc.kind(at) != .Seq { return found }
+    let next = doc.first_child(at)
+    while next is .Some(one) {
+        found.push(one)
+        next = doc.next_child(at, one)
+    }
+    found
+}
+
+priv fn list_of(doc: yaml.Doc, id: Option<yaml.NodeId>, key: str) -> Vec<yaml.NodeId> {
+    let .Some(at) = id else { return [] }
+    list_at(doc, at, key)
+}
+
+priv fn labels_at(doc: yaml.Doc, id: yaml.NodeId, key: str) -> Vec<Label> {
+    let found: Vec<Label> = []
+    let .Some(at) = doc.get(id, key) else { return found }
+    if doc.kind(at) != .Map { return found }
+    let next = doc.first_child(at)
+    while next is .Some(name) {
+        let .Some(value) = doc.next_child(at, name) else { break }
+        found.push(Label { key: doc.as_str(name) ?? "", value: doc.as_str(value) ?? "" })
+        next = doc.next_child(at, value)
+    }
+    found
+}
+
+priv fn read_meta(doc: yaml.Doc, id: yaml.NodeId) -> Meta fails { Damaged } {
+    let .Some(at) = doc.get(id, "metadata") else { fail wrong("metadata.name is missing") }
+    let name = text_at(doc, at, "name")
+    if name.len() == 0 { fail wrong("metadata.name is missing") }
+    let space = text_at(doc, at, "namespace")
+    if space.len() == 0 { space = "default" }
+    // A namespace is a valid host name part, and other names are host names, in every kind used here.
+    if !is_host_name(name) || !is_host_name(space) { fail wrong("metadata.name may hold only lower-case letters, digits, - and .") }
+    let generation = if doc.get(at, "generation") is .Some(n) { doc.as_u64(n) ?? 0 } else { 0 }
+    Meta { id: Id { space, name }, created: text_at(doc, at, "creationTimestamp"), generation, labels: labels_at(doc, at, "labels") }
+}
+
+priv fn port_at(doc: yaml.Doc, id: yaml.NodeId, key: str) -> Option<u16> fails { Damaged } {
+    let .Some(at) = doc.get(id, key) else { return .None }
+    let n = doc.as_u64(at) ?? 0
+    if n == 0 || n > 65535 { fail wrong("port is not a number from 1 to 65535") }
+    .Some(n.to_u16())
+}
+
+priv fn ref_at(doc: yaml.Doc, id: yaml.NodeId, group: str, kind: str) -> Ref {
+    let given = text_at(doc, id, "kind")
+    Ref {
+        group: if doc.get(id, "group").is_some() { text_at(doc, id, "group") } else { group.clone() },
+        kind: if given.len() == 0 { kind.clone() } else { given },
+        space: text_at(doc, id, "namespace"),
+        name: text_at(doc, id, "name"),
+    }
+}
+
+priv fn refs_at(doc: yaml.Doc, spec: Option<yaml.NodeId>, key: str) -> Vec<Ref> {
+    [ref_at(doc, one, "", "") for one in list_of(doc, spec, key)]
+}
+
+priv fn read_gateway(doc: yaml.Doc, spec: Option<yaml.NodeId>, move meta: Meta) -> Gateway fails { Damaged } {
+    let listeners: Vec<Listener> = []
+    for one in list_of(doc, spec, "listeners") {
+        let host = text_at(doc, one, "hostname")
+        if host.len() > 0 && !is_host_name(host) { fail wrong("spec.listeners.hostname is not a valid host name") }
+        let .Some(port) = port_at(doc, one, "port")? else { fail wrong("spec.listeners.port is missing") }
+        let tls = child(doc, one, "tls")
+        let allowed = child(doc, one, "allowedRoutes")
+        let kinds: Vec<Ref> = []
+        for kind in list_of(doc, allowed, "kinds") { kinds.push(ref_at(doc, kind, "gateway.networking.k8s.io", "")) }
+        let certificates: Vec<Ref> = []
+        for ref in list_of(doc, tls, "certificateRefs") { certificates.push(ref_at(doc, ref, "", "Secret")) }
+        listeners.push(Listener {
+            name: text_at(doc, one, "name"),
+            host,
+            port,
+            protocol: match text_at(doc, one, "protocol") { "HTTP" => .Some(.Http), "HTTPS" => .Some(.Https), "TLS" => .Some(.Tls), _ => .None },
+            passthrough: text_of(doc, tls, "mode") == "Passthrough",
+            certificates,
+            from: read_from(doc, allowed),
+            kinds,
+        })
+    }
+    let addresses: Vec<str> = []
+    for one in list_of(doc, spec, "addresses") { addresses.push(text_at(doc, one, "value")) }
+    Gateway { meta, class: text_of(doc, spec, "gatewayClassName"), addresses, listeners }
+}
+
+priv fn read_from(doc: yaml.Doc, allowed: Option<yaml.NodeId>) -> From {
+    let .Some(at) = allowed else { return .Same }
+    let .Some(spaces) = doc.get(at, "namespaces") else { return .Same }
+    match text_at(doc, spaces, "from") {
+        "" | "Same" => .Same,
+        "All" => .All,
+        "Selector" => {
+            let .Some(selector) = doc.get(spaces, "selector") else { return .None }
+            // Rules with operators are not supported, and then nothing is allowed.
+            if list_at(doc, selector, "matchExpressions").len() > 0 { return .None }
+            .Labels(labels_at(doc, selector, "matchLabels"))
+        }
+        _ => .None,
+    }
+}
+
+priv fn read_route(doc: yaml.Doc, spec: Option<yaml.NodeId>, move meta: Meta, tls: bool) -> Route fails { Damaged } {
+    let parents: Vec<Parent> = []
+    for one in list_of(doc, spec, "parentRefs") {
+        parents.push(Parent { ref: ref_at(doc, one, "gateway.networking.k8s.io", "Gateway"), section: text_at(doc, one, "sectionName"), port: port_at(doc, one, "port")? })
+    }
+    let hosts: Vec<str> = []
+    if spec is .Some(at) {
+        for one in list_at(doc, at, "hostnames") {
+            let host = doc.as_str(one) ?? ""
+            if !is_host_name(host) { fail wrong("spec.hostnames is not a valid host name") }
+            hosts.push(host)
+        }
+        // A list that is no list would otherwise mean every name.
+        if doc.get(at, "hostnames") is .Some(given) && doc.kind(given) != .Seq && !doc.is_null(given) { fail wrong("spec.hostnames is not a list") }
+    }
+    let rules: Vec<Rule> = []
+    for one in list_of(doc, spec, "rules") { rules.push(read_rule(doc, one, tls)?) }
+    if rules.is_empty() && !tls { rules.push(Rule { matches: [Match {}], backends: [] }) }
+    Route { meta, tls, parents, hosts, rules }
+}
+
+priv fn read_rule(doc: yaml.Doc, id: yaml.NodeId, tls: bool) -> Rule fails { Damaged } {
+    let rule = Rule { matches: [], backends: [] }
+    for key in ["timeouts", "retry", "sessionPersistence"] {
+        if doc.get(id, key).is_some() { rule.unsupported = key.clone() }
+    }
+    for one in list_at(doc, id, "matches") { rule.matches.push(read_match(doc, one, mut rule.unsupported)?) }
+    if rule.matches.is_empty() { rule.matches.push(Match {}) }
+    if !tls {
+        for one in list_at(doc, id, "filters") { read_filter(doc, one, mut rule)? }
+    }
+    for one in list_at(doc, id, "backendRefs") {
+        if list_at(doc, one, "filters").len() > 0 { rule.unsupported = "filters of one service" }
+        let ref = ref_at(doc, one, "", "Service")
+        if ref.name.len() == 0 { fail wrong("backendRefs.name is missing") }
+        let weight: u64 = 1
+        if doc.get(one, "weight") is .Some(given) {
+            weight = doc.as_u64(given) ?? 1_000_001
+            if weight > 1_000_000 { fail wrong("backendRefs.weight is not a number from 0 to 1000000") }
+        }
+        rule.backends.push(Backend { ref, port: port_at(doc, one, "port")?, weight })
+    }
+    if rule.redirect.is_some() && !rule.backends.is_empty() { fail wrong("a rule cannot have a redirect and backendRefs") }
+    rule
+}
+
+priv fn read_match(doc: yaml.Doc, id: yaml.NodeId, mut unsupported: str) -> Match fails { Damaged } {
+    let found = Match { method: text_at(doc, id, "method") }
+    if found.method.len() > 0 && !is_token(found.method) { fail wrong("method is not valid") }
+    if doc.get(id, "path") is .Some(path) {
+        match text_at(doc, path, "type") {
+            "" | "PathPrefix" => {}
+            "Exact" => found.exact = true,
+            _ => unsupported = "this type of path",
+        }
+        let value = text_at(doc, path, "value")
+        if value.len() > 0 {
+            if !value.starts_with("/") || !is_plain(value) || value.contains(" ") { fail wrong("path.value must start with / and hold no spaces") }
+            let .Some(same) = plain_path(value) else { fail wrong("path.value may not hold . or .. as a part") }
+            found.path = same
+        }
+    }
+    found.headers = read_pairs(doc, id, "headers", mut unsupported)?
+    for h in mut found.headers { h.name = std.text.lower(h.name) }
+    found.query = read_pairs(doc, id, "queryParams", mut unsupported)?
+    found
+}
+
+/// Reads names with values. Of a name that is given twice, only the first counts.
+priv fn read_pairs(doc: yaml.Doc, id: yaml.NodeId, key: str, mut unsupported: str) -> Vec<Header> fails { Damaged } {
+    let found: Vec<Header> = []
+    for one in list_at(doc, id, key) {
+        let kind = text_at(doc, one, "type")
+        if kind.len() > 0 && kind != "Exact" { unsupported = "this type of $key" }
+        let name = text_at(doc, one, "name")
+        if !is_token(name) { fail wrong("$key.name is not valid") }
+        if !found.any({ h => std.text.eq_ignore_ascii_case(h.name, name) }) { found.push(Header { name, value: text_at(doc, one, "value") }) }
+    }
+    found
+}
+
+priv fn read_filter(doc: yaml.Doc, id: yaml.NodeId, mut rule: Rule) fails { Damaged } {
+    match text_at(doc, id, "type") {
+        "RequestHeaderModifier" => if doc.get(id, "requestHeaderModifier") is .Some(at) { rule.request.push(read_change(doc, at)?) },
+        "ResponseHeaderModifier" => if doc.get(id, "responseHeaderModifier") is .Some(at) { rule.answer.push(read_change(doc, at)?) },
+        "RequestRedirect" => if doc.get(id, "requestRedirect") is .Some(at) { rule.redirect = .Some(read_redirect(doc, at)?) },
+        other => rule.unsupported = "the filter $other",
+    }
+}
+
+priv fn read_change(doc: yaml.Doc, id: yaml.NodeId) -> HeaderChange fails { Damaged } {
+    let change = HeaderChange { set: headers_at(doc, id, "set")?, add: headers_at(doc, id, "add")? }
+    for one in list_at(doc, id, "remove") {
+        let name = std.text.lower(doc.as_str(one) ?? "")
+        check_header(name, "")?
+        change.remove.push(name)
+    }
+    change
+}
+
+priv fn headers_at(doc: yaml.Doc, id: yaml.NodeId, key: str) -> Vec<Header> fails { Damaged } {
+    let found: Vec<Header> = []
+    for one in list_at(doc, id, key) {
+        let header = Header { name: text_at(doc, one, "name"), value: text_at(doc, one, "value") }
+        check_header(header.name, header.value)?
+        found.push(header)
+    }
+    found
+}
+
+priv fn check_header(name: str, value: str) fails { Damaged } {
+    if !is_token(name) || !is_plain(value) { fail wrong("a header holds characters that are not allowed") }
+    for c in CARRIERS { if std.text.eq_ignore_ascii_case(name, c) { fail wrong("a filter may not change this header") } }
+}
+
+priv fn read_redirect(doc: yaml.Doc, id: yaml.NodeId) -> Redirect fails { Damaged } {
+    let to = Redirect { scheme: text_at(doc, id, "scheme"), host: text_at(doc, id, "hostname"), port: port_at(doc, id, "port")? }
+    if to.scheme != "" && to.scheme != "http" && to.scheme != "https" { fail wrong("requestRedirect.scheme is not http or https") }
+    if to.host != "" && (!is_host_name(to.host) || to.host.starts_with("*")) { fail wrong("requestRedirect.hostname is not a valid host name") }
+    if doc.get(id, "statusCode") is .Some(given) {
+        let status = doc.as_u64(given) ?? 0
+        if !(status == 301 || status == 302 || status == 303 || status == 307 || status == 308) { fail wrong("requestRedirect.statusCode is not 301, 302, 303, 307 or 308") }
+        to.status = status.to_u16()
+    }
+    if doc.get(id, "path") is .Some(path) {
+        to.prefix = text_at(doc, path, "type") == "ReplacePrefixMatch"
+        let value = text_at(doc, path, if to.prefix { "replacePrefixMatch" } else { "replaceFullPath" })
+        if !is_plain(value) || value.contains(" ") { fail wrong("requestRedirect.path is not valid") }
+        to.path = .Some(value)
+    }
+    to
+}
+
+priv fn read_service(doc: yaml.Doc, spec: Option<yaml.NodeId>, id: Id) -> Service fails { Damaged } {
+    let ports: Vec<ServicePort> = []
+    for one in list_of(doc, spec, "ports") {
+        let .Some(port) = port_at(doc, one, "port")? else { continue }
+        ports.push(ServicePort { name: text_at(doc, one, "name"), port })
+    }
+    let external = if text_of(doc, spec, "type") == "ExternalName" { text_of(doc, spec, "externalName") } else { "" }
+    if external.len() > 0 && (!is_host_name(external) || external.starts_with("*")) { fail wrong("spec.externalName is not a valid host name") }
+    Service { id: id.clone(), ports, external }
+}
+
+priv fn read_slice(doc: yaml.Doc, id: yaml.NodeId, meta: Meta) -> Slice fails { Damaged } {
+    let service: str = ""
+    for l in meta.labels { if l.key == "kubernetes.io/service-name" { service = l.value.clone() } }
+    let ports: Vec<ServicePort> = []
+    for one in list_at(doc, id, "ports") {
+        let .Some(port) = port_at(doc, one, "port")? else { continue }
+        ports.push(ServicePort { name: text_at(doc, one, "name"), port })
+    }
+    let addresses: Vec<str> = []
+    for one in list_at(doc, id, "endpoints") {
+        if doc.get(one, "conditions") is .Some(at) && doc.get(at, "ready") is .Some(ready) && doc.as_bool(ready) == .Some(false) { continue }
+        for address in list_at(doc, one, "addresses") {
+            let text = doc.as_str(address) ?? ""
+            let _ = std.sys.IpAddr.parse(text) catch { std.Malformed { .. } => fail wrong("endpoints.addresses is not an IP address") }
+            addresses.push(text)
+        }
+    }
+    Slice { space: meta.id.space.clone(), service, ports, addresses }
+}

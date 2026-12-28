@@ -1,0 +1,262 @@
+namespace nekyia
+
+/// The name under which Nekyia looks for its Gateways in a cluster.
+const CONTROLLER: str = "numinosumworks.github.io/nekyia"
+
+const GATEWAY_GROUP: str = "gateway.networking.k8s.io"
+
+/// Where the requests of one rule can go.
+pub struct Choice {
+    name: str,
+    weight: u64,
+    targets: Vec<Target>,
+    /// Why this service cannot be used, or empty.
+    fault: str,
+}
+
+/// What happens with a request that fits.
+pub struct Served {
+    source: Source,
+    route: Id,
+    request: Vec<HeaderChange>,
+    answer: Vec<HeaderChange>,
+    redirect: Option<Redirect>,
+    choices: Vec<Choice>,
+}
+
+/// One line of the table: requests that fit all of this follow `served`.
+pub struct Entry {
+    /// The address of the Gateway, or empty for every address.
+    address: str,
+    port: u16,
+    protocol: Protocol,
+    host: str,
+    fit: Match,
+    created: str,
+    id: Id,
+    /// The place in `Table.served`.
+    served: u64,
+}
+
+/// Whether one route is served by one Gateway, and why not.
+pub struct Verdict {
+    source: Source,
+    tls: bool,
+    route: Id,
+    generation: u64,
+    parent: Parent,
+    gateway: Id,
+    /// `Accepted`, or the reason why the route is not served.
+    accepted: str,
+    /// `ResolvedRefs`, or what is wrong with its services.
+    resolved: str,
+    /// The names under which it is served.
+    hosts: Vec<str>,
+    /// The names, with the port, that the owner has not allowed.
+    outside: Vec<str>,
+    listeners: Vec<str>,
+}
+
+pub struct Table { entries: Vec<Entry> = [], served: Vec<Served> = [], verdicts: Vec<Verdict> = [] }
+
+/// Makes the table from everything that was read. A name outside `boundary` never gets into it.
+priv fn build_table(boundary: Vec<Allowed>, worlds: Vec<World>) -> Table {
+    let table = Table {}
+    for world in worlds {
+        for route in world.routes {
+            let rules: Vec<u64> = []
+            let resolved: str = "ResolvedRefs"
+            for rule in route.rules {
+                let choices: Vec<Choice> = []
+                for b in rule.backends {
+                    let choice = resolve(world, route, b)
+                    if choice.fault.len() > 0 && resolved == "ResolvedRefs" { resolved = choice.fault.clone() }
+                    choices.push(move choice)
+                }
+                rules.push(table.served.len())
+                table.served.push(Served { source: world.source, route: route.meta.id.clone(), request: rule.request.clone(), answer: rule.answer.clone(), redirect: rule.redirect.clone(), choices })
+            }
+            for parent in route.parents { attach(mut table, boundary, world, route, parent, rules, resolved) }
+        }
+    }
+    table.entries.sort_by { a, b => before(a, b) }
+    table
+}
+
+priv fn attach(mut table: Table, boundary: Vec<Allowed>, world: World, route: Route, parent: Parent, rules: Vec<u64>, resolved: str) {
+    let wanted = Id { space: if parent.ref.space.len() > 0 { parent.ref.space.clone() } else { route.meta.id.space.clone() }, name: parent.ref.name.clone() }
+    let verdict = Verdict { source: world.source, tls: route.tls, route: route.meta.id.clone(), generation: route.meta.generation, parent: parent.clone(), gateway: wanted.clone(), accepted: "Accepted", resolved: resolved.clone(), hosts: [], outside: [], listeners: [] }
+    let .Some(gateway) = own_gateway(world, parent.ref, wanted) else {
+        // In a cluster, the route can belong to another program.
+        if world.source == .Files {
+            verdict.accepted = "NoMatchingParent"
+            table.verdicts.push(move verdict)
+        }
+        return
+    }
+    // How far the best listener got: 0 no listener, 1 not allowed, 2 no common name, 3 fits.
+    let reached: u64 = 0
+    let unsupported = route.rules.any({ r => r.unsupported.len() > 0 })
+    for l in gateway.listeners {
+        if parent.section.len() > 0 && parent.section != l.name { continue }
+        if parent.port is .Some(port) && port != l.port { continue }
+        reached = std.num.max(reached, 1)
+        if !takes_route(world, gateway, l, route) { continue }
+        reached = std.num.max(reached, 2)
+        let names: Vec<str> = []
+        if route.hosts.is_empty() { names.push(l.host.clone()) }
+        for h in route.hosts { if common_names(l.host, h) is .Some(name) { names.push(name.clone()) } }
+        if names.is_empty() { continue }
+        reached = 3
+        verdict.listeners.push(l.name.clone())
+        let .Some(protocol) = l.protocol else { continue }
+        for name in names {
+            let allowed = allowed_names(boundary, name, l.port, protocol)
+            if allowed.is_empty() { verdict.outside.push("${if name.len() == 0 { "*" } else { name.clone() }}:${l.port}") }
+            if unsupported { continue }
+            for host in allowed {
+                if !verdict.hosts.contains(host) { verdict.hosts.push(host.clone()) }
+                for i in 0..route.rules.len() {
+                    for fit in route.rules[i].matches {
+                        table.entries.push(Entry { address: first_address(gateway), port: l.port, protocol, host: host.clone(), fit: fit.clone(), created: route.meta.created.clone(), id: route.meta.id.clone(), served: rules[i] })
+                    }
+                }
+            }
+        }
+    }
+    if reached == 0 { verdict.accepted = "NoMatchingParent" }
+    if reached == 1 { verdict.accepted = "NotAllowedByListeners" }
+    if reached == 2 {
+        verdict.accepted = "NoMatchingListenerHostname"
+        // With files, the listeners are the boundary itself.
+        if world.source == .Files {
+            verdict.accepted = "OutsideBoundary"
+            verdict.outside = route.hosts.clone()
+        }
+    }
+    if reached == 3 && verdict.hosts.is_empty() { verdict.accepted = if unsupported { "UnsupportedValue" } else { "OutsideBoundary" } }
+    table.verdicts.push(move verdict)
+}
+
+priv fn first_address(g: Gateway) -> str { if g.addresses.len() > 0 { g.addresses[0].clone() } else { "" } }
+
+/// The Gateway that `wanted` names, if it is one of Nekyia's.
+priv fn own_gateway(world: World, ref: Ref, wanted: Id) -> Option<Gateway> {
+    if ref.kind != "Gateway" || ref.group != GATEWAY_GROUP { return .None }
+    for g in world.gateways { if g.meta.id == wanted && is_own(world, g) { return .Some(g.clone()) } }
+    .None
+}
+
+priv fn is_own(world: World, g: Gateway) -> bool {
+    world.source == .Files || world.classes.any({ c => c.name == g.class && c.controller == CONTROLLER })
+}
+
+/// Whether the listener is for this kind of route, from this namespace.
+priv fn takes_route(world: World, g: Gateway, l: Listener, route: Route) -> bool {
+    let .Some(protocol) = l.protocol else { return false }
+    if route.tls != (protocol == .Tls) || protocol == .Tls && !l.passthrough { return false }
+    let kind: str = if route.tls { "TLSRoute" } else { "HTTPRoute" }
+    if !l.kinds.is_empty() && !l.kinds.any({ k => k.kind == kind && k.group == GATEWAY_GROUP }) { return false }
+    match l.from {
+        .Same => route.meta.id.space == g.meta.id.space,
+        .All => true,
+        .None => false,
+        .Labels(wanted) => {
+            for s in world.spaces {
+                if s.name == route.meta.id.space { return wanted.all({ w => s.labels.any({ l => l == w }) }) }
+            }
+            false
+        }
+    }
+}
+
+/// Whether a `ReferenceGrant` lets an object of this kind refer to `to`.
+priv fn is_granted(world: World, from_kind: str, from_space: str, to: Ref, space: str) -> bool {
+    if space == from_space { return true }
+    for g in world.grants {
+        if g.space != space { continue }
+        if !g.from.any({ f => f.group == GATEWAY_GROUP && f.kind == from_kind && f.space == from_space }) { continue }
+        if g.to.any({ t => t.group == to.group && t.kind == to.kind && (t.name.len() == 0 || t.name == to.name) }) { return true }
+    }
+    false
+}
+
+/// Finds the addresses of a service.
+priv fn resolve(world: World, route: Route, b: Backend) -> Choice {
+    let space = if b.ref.space.len() > 0 { b.ref.space.clone() } else { route.meta.id.space.clone() }
+    let choice = Choice { name: "$space/${b.ref.name}", weight: b.weight, targets: [], fault: "" }
+    if b.ref.group.len() > 0 || b.ref.kind != "Service" {
+        choice.fault = "InvalidKind"
+        return choice
+    }
+    if !is_granted(world, if route.tls { "TLSRoute" } else { "HTTPRoute" }, route.meta.id.space, b.ref, space) {
+        choice.fault = "RefNotPermitted"
+        return choice
+    }
+    choice.fault = "BackendNotFound"
+    let .Some(port) = b.port else { return choice }
+    for s in world.services {
+        if s.id.space != space || s.id.name != b.ref.name { continue }
+        if s.external.len() > 0 {
+            // A name could point an account in the cluster at anything, so only files may use one.
+            if world.source == .Files {
+                choice.fault = ""
+                choice.targets.push(Target { host: s.external.clone(), port })
+            }
+            return choice
+        }
+        for p in s.ports {
+            if p.port != port { continue }
+            choice.fault = ""
+            for slice in world.slices {
+                if slice.space != space || slice.service != s.id.name { continue }
+                for sp in slice.ports {
+                    if sp.name != p.name { continue }
+                    for address in slice.addresses {
+                        let target = Target { host: address.clone(), port: sp.port }
+                        if (world.source == .Files || !is_local(address)) && !choice.targets.contains(target) { choice.targets.push(move target) }
+                    }
+                }
+            }
+        }
+    }
+    choice
+}
+
+/// Whether an address means this server itself or only its own cable. The cluster may not send
+/// traffic there, because programs listen there that trust everyone who can reach them.
+priv fn is_local(address: str) -> bool {
+    let ip = std.sys.IpAddr.parse(address) catch { std.Malformed { .. } => return true }
+    match ip {
+        .V4(v4) => {
+            let o = v4.octets()
+            o[0] == 0 || o[0] == 127 || o[0] >= 224 || o[0] == 169 && o[1] == 254
+        }
+        // The first block holds loopback and the IPv4 addresses written as IPv6.
+        .V6(v6) => {
+            let o = v6.octets()
+            o[0] == 0 || o[0] >= 254
+        }
+    }
+}
+
+/// The order of the Gateway API: the first entry that fits a request wins.
+priv fn before(a: Entry, b: Entry) -> Ordering {
+    let steps = [
+        host_rank(b.host).cmp(host_rank(a.host)),
+        path_rank(b.fit).cmp(path_rank(a.fit)),
+        a.fit.method.is_empty().cmp(b.fit.method.is_empty()),
+        b.fit.headers.len().cmp(a.fit.headers.len()),
+        b.fit.query.len().cmp(a.fit.query.len()),
+        a.created.cmp(b.created),
+        a.id.cmp(b.id),
+        a.served.cmp(b.served),
+    ]
+    for s in steps { if s != .Equal { return s } }
+    .Equal
+}
+
+/// An exact name goes before every pattern, and a longer pattern before a shorter one.
+priv fn host_rank(host: str) -> u64 { if host.starts_with("*") || host.len() == 0 { host.len() } else { 1000 + host.len() } }
+
+priv fn path_rank(fit: Match) -> u64 { if fit.exact { 1_000_000_000 } else { fit.path.len() } }
