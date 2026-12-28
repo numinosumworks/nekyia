@@ -1,0 +1,20 @@
+namespace nekyia
+
+const VERSION: str = "0.1.0"
+
+/// The answer to `nekyia version`, as JSON.
+pub fn version_json() -> str {
+    "{\"ok\":true,\"name\":\"nekyia\",\"version\":\"$VERSION\"}"
+}
+
+/// Runs the command given on the command line. Exit status 2 means wrong use.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let (status, text): (u8, str) = if args.len() == 1 && args[0] == "version" {
+        (0, version_json())
+    } else {
+        (2, failure("WRONG_USE", "Use: nekyia version", Step { action: "version", needs: "read" }))
+    }
+    std.sys.Stdio.write_out("$text\n")?
+    status
+}
