@@ -71,7 +71,7 @@ fn add_list(mut c: Cluster, body: [u8]) fails { std.json.Bad } {
             }
             objects.push("{${std.text.join(parts, ",")}}")
             // A name becomes a part of an address, so it must be a name.
-            if !k.reports || !is_host_name(kept.name) || kept.space != "" && !is_host_name(kept.space) { continue }
+            if !k.reports || !is_object_name(kept.name) || kept.space != "" && !is_object_name(kept.space) { continue }
             let path = if kept.space == "" { "${k.path()}/${kept.name}" } else { "${k.base}/namespaces/${kept.space}/${k.plural}/${kept.name}" }
             let status: str = if one.opt_field("status")? is .Some(s) { text_of_json(s.raw()?) } else { "{}" }
             c.items.push(ClusterItem { kind: k.kind.clone(), id: Id { space: if kept.space == "" { "default" } else { kept.space.clone() }, name: kept.name.clone() }, path, version: meta.str_or("resourceVersion", "")?, generation: kept.generation, status })

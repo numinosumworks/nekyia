@@ -140,8 +140,8 @@ priv fn read_meta(doc: yaml.Doc, id: yaml.NodeId) -> Meta fails { Damaged } {
     if name.len() == 0 { fail wrong("metadata.name is missing") }
     let space = text_at(doc, at, "namespace")
     if space.len() == 0 { space = "default" }
-    // A namespace is a valid host name part, and other names are host names, in every kind used here.
-    if !is_host_name(name) || !is_host_name(space) { fail wrong("metadata.name may hold only lower-case letters, digits, - and .") }
+    // Every kind used here has names of this form.
+    if !is_object_name(name) || !is_object_name(space) { fail wrong("metadata.name may hold only lower-case letters, digits, - and .") }
     let generation = if doc.get(at, "generation") is .Some(n) { doc.as_u64(n) ?? 0 } else { 0 }
     Meta { id: Id { space, name }, created: text_at(doc, at, "creationTimestamp"), generation, labels: labels_at(doc, at, "labels") }
 }

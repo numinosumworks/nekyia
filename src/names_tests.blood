@@ -1,5 +1,12 @@
 namespace nekyia
 
+test "names of objects may have long parts, and nothing else that host names may not" {
+    let long: str = ""
+    for _ in 0..253 { long.push("a") }
+    assert is_object_name(long) && !is_host_name(long) && is_object_name("photos.v1")
+    for bad in ["", "*.a", "a..b", "../a", "a/b", "a.", "-a", "A", "${long}a"] { assert !is_object_name(bad) }
+}
+
 test "host names are lower case, with a star only at the start" {
     for good in ["a", "photos.home.example", "*.home.example", "1.a-b.c"] { assert is_host_name(good) }
     for bad in ["", "*", "*.", "a..b", ".a", "a.", "-a.b", "a-.b", "A.b", "a.*.b", "a b", "a:80", "a/b", "*a.b", "ä.b", "a_b", "a\n.b"] { assert !is_host_name(bad) }

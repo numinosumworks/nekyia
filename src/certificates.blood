@@ -208,9 +208,11 @@ priv fn use_certificate(mut s: Safe, files: CertificateFiles, chain: Vec<u8>, ke
     if place is .Some(i) {
         for name in s.held[i].info.names { if !info.names.contains(name) { fail Unfit { why: "it does not have the name $name, which the one before it has" } } }
     }
-    let server = make_server(chain, key, info.names)?
+    let server = make_server(chain, key)?
     let held = Held { info: CertificateInfo { path: path.clone(), names: info.names.clone(), not_after: info.not_after }, key: files.key.clone(), server: move server }
     if place is .Some(i) { free_held(std.mem.replace<Held>(mut s.held[i], move held)) } else { s.held.push_linear(move held) }
+    // A Gateway may name it, but no visitor ever gets it.
+    if info.names.is_empty() { fail Unfit { why: "it has no names" } }
 }
 
 priv struct Dates { names: Vec<str>, not_before: i64, not_after: i64 }
@@ -222,14 +224,14 @@ priv fn certificate_info(path: str, chain: Vec<u8>) -> Dates fails { Unfit } {
     let sans = cert.sans(ders[0]) catch { _ => fail Unfit { why: "it is damaged" } }
     let names: Vec<str> = []
     for san in sans { if san is .Dns(name) && is_host_name(std.text.lower(name)) { names.push(std.text.lower(name)) } }
-    if names.is_empty() { fail Unfit { why: "it has no names" } }
     Dates { names, not_before: cert.not_before, not_after: cert.not_after }
 }
 
 /// Fails when the key does not belong to the certificate.
-priv fn make_server(chain: Vec<u8>, key: Vec<u8>, names: Vec<str>) -> tls.TlsServer fails { Unfit } {
+priv fn make_server(chain: Vec<u8>, key: Vec<u8>) -> tls.TlsServer fails { Unfit } {
     try {
-        let identity = tls.ServerIdentity.from_pem(chain, key, names.clone())?
+        // No names: Nekyia chooses the certificate itself, and Blood refuses names such as `*.lan`.
+        let identity = tls.ServerIdentity.from_pem(chain, key, [])?
         let identities = Vec.new_linear<tls.ServerIdentity>()
         identities.push_linear(move identity)
         tls.TlsServer.from_config(tls.ServerConfig { identities: move identities, fallback: .Some(0), alpn: ["http/1.1"], suites: [], groups: [] })?

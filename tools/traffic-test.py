@@ -185,6 +185,8 @@ def use(base, name="home", key=None):
 
 first = make_certificate("first", ["*.home.example"])
 use(first)
+# Many home networks end in one word.
+use(make_certificate("short", ["*.lan"]), "short")
 subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "2", "-subj", "/CN=tls.home.example",
                 "-addext", "subjectAltName=DNS:tls.home.example", "-keyout", folder + "/key.pem", "-out", folder + "/cert.pem"], check=True, capture_output=True)
 tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); tls.load_cert_chain(folder + "/cert.pem", folder + "/key.pem")
@@ -354,6 +356,7 @@ def https_status(host, name="app.home.example"):
     except (OSError, IndexError): return 0
 
 
+check("a certificate for *.lan is used", soon(lambda: '"certificate used","about":"%s/short.crt"' % certificates in open(folder + "/log").read()))
 check("HTTPS is opened with the certificate from the folder", https_status("app.home.example") == 200)
 check("the service hears that the visitor used HTTPS", "x-forwarded-proto: https" in seen[-1].lower())
 check("one encrypted connection cannot reach another name", https_status("dead.home.example") == 421)

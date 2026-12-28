@@ -143,7 +143,8 @@ priv fn start_sealed(mut f: Flow) -> bool needs { Gate } {
         return true
     }
     if way is .Fault { fault } { let _ = Gate.save_fault(f.name, "", "", fault) }
-    refuse_sealed(mut f)
+    // The official tests expect that the connection just closes, without an alert.
+    f.stage = .Last
     true
 }
 
@@ -157,11 +158,7 @@ priv fn opened_flow(mut f: Flow) {
 /// Nekyia cannot open the encryption, because it has no certificate for the name.
 priv fn not_opened(mut f: Flow) needs { Gate } {
     let _ = Gate.save_fault(f.name, "", "", Fault { status: 0, code: "CERTIFICATE_INVALID", cause: "There is no certificate in use for this name" })
-    refuse_sealed(mut f)
-}
-
-/// Tells the visitor in the language of encrypted connections that this name does not exist here.
-priv fn refuse_sealed(mut f: Flow) {
+    // This says in the language of encrypted connections that the name does not exist here.
     f.to_client.push_bytes(b"\x15\x03\x03\x00\x02\x02\x70")
     f.stage = .Last
 }

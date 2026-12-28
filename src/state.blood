@@ -109,13 +109,23 @@ fn is_our_condition(c: std.json.Cursor) -> bool {
 
 fn old_state(status: str) -> OwnState { std.json.decode<OwnState>(status) ?? OwnState {} }
 
+/// What Nekyia can do, as the names that the Gateway API has for it, in the order of the alphabet.
+const FEATURES: str = "[{\"name\":\"Gateway\"},{\"name\":\"HTTPRoute\"},{\"name\":\"ReferenceGrant\"},{\"name\":\"TLSRoute\"}]"
+
+@derive(std.Eq, std.Json)
+struct Feature { name: str }
+
+@derive(std.Json)
+struct ClassFeatures { supportedFeatures: Vec<Feature> = [] }
+
 fn class_status(item: ClusterItem, now: str) -> Option<str> fails { std.json.Bad } {
     let old = old_state(item.status).conditions.filter { o => o.kind == "Accepted" }
     let new = [condition("Accepted", true, ("Accepted", "Nekyia serves the Gateways of this class"), item.generation, old, now)]
-    if new == old { return .None }
+    let known = (std.json.decode<ClassFeatures>(item.status) ?? ClassFeatures {}).supportedFeatures
+    if new == old && std.json.encode(known) == FEATURES { return .None }
     let others = split_list(item.status, "conditions", is_our_condition)?.1
     others.push(std.json.encode(new[0]))
-    .Some("{\"conditions\":[${std.text.join(others, ",")}]}")
+    .Some("{\"conditions\":[${std.text.join(others, ",")}],\"supportedFeatures\":$FEATURES}")
 }
 
 fn route_status(item: ClusterItem, verdicts: Vec<Verdict>, now: str) -> Option<str> fails { std.json.Bad } {
@@ -189,7 +199,7 @@ fn listener_states(world: World, table: Table, g: Gateway, facts: StatusFacts, o
         if l.protocol.is_none() { accepted = ("UnsupportedProtocol", "Nekyia serves HTTP, HTTPS and TLS") }
         if l.protocol == .Some(.Tls) && !l.passthrough { accepted = ("UnsupportedValue", "Nekyia passes TLS on unopened, so mode must be Passthrough") }
         let kinds: Vec<RouteKind> = []
-        if l.protocol.is_some() && (l.kinds.is_empty() || l.kinds.any({ k => k.kind == kind && k.group == GATEWAY_GROUP })) { kinds.push(RouteKind { group: GATEWAY_GROUP, kind: kind.clone() }) }
+        if accepted.0 == "Accepted" && (l.kinds.is_empty() || l.kinds.any({ k => k.kind == kind && k.group == GATEWAY_GROUP })) { kinds.push(RouteKind { group: GATEWAY_GROUP, kind: kind.clone() }) }
         let resolved: (str, str) = ("ResolvedRefs", "Everything this listener names was found")
         if l.protocol == .Some(.Https) { resolved = certificate_state(world, g, l, facts) }
         if l.kinds.any({ k => k.kind != kind || k.group != GATEWAY_GROUP }) { resolved = ("InvalidRouteKinds", "This listener takes only $kind") }
@@ -198,11 +208,14 @@ fn listener_states(world: World, table: Table, g: Gateway, facts: StatusFacts, o
         if l.protocol is .Some(p) && running.0 == "Programmed" && allowed_names(facts.boundary, l.host, l.port, p).is_empty() { running = ("OutsideBoundary", "The owner has not allowed ${if l.host == "" { "any name" } else { l.host.clone() }} on port ${l.port}") }
         let attached: Vec<(Id, bool)> = []
         for v in table.verdicts { if v.source == .Cluster && v.gateway == g.meta.id && v.listeners.contains(l.name) && !attached.any({ a => a.0 == v.route && a.1 == v.tls }) { attached.push((v.route.clone(), v.tls)) } }
-        states.push(ListenerState { name: l.name.clone(), supportedKinds: kinds, attachedRoutes: attached.len(), conditions: [
+        let conditions: Vec<Condition> = [
             condition("Accepted", accepted.0 == "Accepted", accepted, generation, had, now),
             condition("Programmed", running.0 == "Programmed", running, generation, had, now),
             condition("ResolvedRefs", resolved.0 == "ResolvedRefs", resolved, generation, had, now),
-        ] })
+        ]
+        // What other programs wrote about this listener stays.
+        for h in had { if !conditions.any({ c => c.kind == h.kind }) { conditions.push(h.clone()) } }
+        states.push(ListenerState { name: l.name.clone(), supportedKinds: kinds, attachedRoutes: attached.len(), conditions })
     }
     states
 }
@@ -219,5 +232,5 @@ fn certificate_state(world: World, g: Gateway, l: Listener, facts: StatusFacts) 
         let folder = "${space}_${r.name}"
         if !facts.certificates.contains(folder) { return ("InvalidCertificateRef", "Nekyia reads no Secrets. Put the certificate and its key in the folder $folder of its certificates") }
     }
-    ("ResolvedRefs", "The certificates are in use")
+    ("ResolvedRefs", "The certificates were found")
 }

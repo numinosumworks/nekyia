@@ -69,19 +69,19 @@ test "the Gateways of other programs get no status and no route" {
     let (world, table) = cluster_table(c, home_boundary())?
     assert table.entries.is_empty()
     let writes = status_writes(c, world, table, StatusFacts {}, TIME)
-    assert writes.len() == 1 && writes[0].path.ends_with("/gatewayclasses/nekyia/status")
+    assert writes.len() == 1 && writes[0].path.ends_with("/gatewayclasses/nekyia/status") && writes[0].body.contains("\"supportedFeatures\":[{\"name\":\"Gateway\"}")
 }
 
 test "what other programs wrote into a status stays, and nothing is written twice" {
     let foreign = r#"{"parentRef":{"name":"else"},"controllerName":"example.com/other","conditions":[{"type":"Accepted","status":"True","reason":"Accepted","message":"","lastTransitionTime":"2020-01-01T00:00:00Z"}]}"#
-    let c = cluster_of([CLASSES, gateways("nekyia", HTTP, r#"{"conditions":[{"type":"example.com/Seen","status":"True","reason":"Seen","message":"m","lastTransitionTime":"2020-01-01T00:00:00Z"}]}"#), routes("photos.home.example", "{\"parents\":[$foreign]}"), SERVICES, SLICES])?
+    let c = cluster_of([CLASSES, gateways("nekyia", HTTP, r#"{"conditions":[{"type":"example.com/Seen","status":"True","reason":"Seen","message":"m","lastTransitionTime":"2020-01-01T00:00:00Z"}],"listeners":[{"name":"http","supportedKinds":[],"attachedRoutes":0,"conditions":[{"type":"example.com/OnListener","status":"True","reason":"Seen","message":"m","lastTransitionTime":"2020-01-01T00:00:00Z"}]}]}"#), routes("photos.home.example", "{\"parents\":[$foreign]}"), SERVICES, SLICES])?
     let (world, table) = cluster_table(c, home_boundary())?
     let facts = StatusFacts { address: "192.168.1.2" }
     let writes = status_writes(c, world, table, facts, TIME)
     assert writes.len() == 3
     for w in writes {
         if w.path.contains("/httproutes/") { assert w.body.contains("example.com/other") && w.body.contains("\"controllerName\":\"numinosumworks.github.io/nekyia\"") }
-        if w.path.contains("/gateways/") { assert w.body.contains("example.com/Seen") && w.body.contains("192.168.1.2") && w.body.contains("\"attachedRoutes\":1") }
+        if w.path.contains("/gateways/") { assert w.body.contains("example.com/Seen") && w.body.contains("example.com/OnListener") && w.body.contains("192.168.1.2") && w.body.contains("\"attachedRoutes\":1") }
     }
     // The cluster gives back what was written. Then there is nothing to write, also not later.
     let after = c.clone()
@@ -108,6 +108,7 @@ test "a listener says what is wrong with it" {
     let reasons = found.map { l => std.text.join(l.conditions.map({ k => "${k.kind}=${k.reason}" }), " ") }
     assert reasons[0].contains("Accepted=UnsupportedProtocol") && found[0].supportedKinds.is_empty()
     assert reasons[1].contains("Accepted=UnsupportedValue")
+    assert found[1].supportedKinds.is_empty()
     assert reasons[2].contains("ResolvedRefs=InvalidRouteKinds") && found[2].supportedKinds.len() == 1
     assert reasons[3].contains("ResolvedRefs=InvalidCertificateRef")
     assert reasons[4].contains("ResolvedRefs=RefNotPermitted")
