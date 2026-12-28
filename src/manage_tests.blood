@@ -303,3 +303,15 @@ test "only the owner connects a cluster, and its token is never shown" {
         assert agent("pause", "")?.changed && owner("connect", access.replace("6443", "6444"))?.code == "CHANGES_PAUSED"
     }
 }
+
+test "only Nekyia can read the file with the token, from its first moment" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("nekyia-token-")?
+        defer dir.close() ?? ()
+        let path = "${dir.path()}/$CLUSTER_FILE"
+        for text in ["first", "second"] {
+            write_one(FileWrite { path: path.clone(), text: .Some(text.clone()) })?
+            assert std.sys.Fs.read_text(path)? == text && std.sys.Fs.lstat(path)?.mode.to_u32() & 0o777 == 0o600
+        }
+    }
+}
