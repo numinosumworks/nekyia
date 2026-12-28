@@ -146,6 +146,19 @@ priv fn start_sealed(mut f: Flow) -> bool needs { Gate } {
     true
 }
 
+/// Nekyia opened the encryption, so requests follow.
+priv fn opened_flow(mut f: Flow) {
+    f.sealed = false
+    f.secure = true
+    f.stage = .Start
+}
+
+/// Nekyia cannot open the encryption, because it has no certificate for the name.
+priv fn not_opened(mut f: Flow) needs { Gate } {
+    let _ = Gate.save_fault(f.name, "", "", Fault { status: 0, code: "CERTIFICATE_INVALID", cause: "There is no certificate in use for this name" })
+    refuse_sealed(mut f)
+}
+
 /// Tells the visitor in the language of encrypted connections that this name does not exist here.
 priv fn refuse_sealed(mut f: Flow) {
     f.to_client.push_bytes(b"\x15\x03\x03\x00\x02\x02\x70")
@@ -176,6 +189,12 @@ priv fn start_request(mut f: Flow) -> bool needs { Gate } {
 }
 
 priv fn begin_request(mut f: Flow, move r: Request) needs { Gate } {
+    if f.secure && r.host != f.name {
+        f.keep = false
+        f.request = .Some(r)
+        fault_page(mut f, Fault { status: 421, code: "BAD_REQUEST", cause: "The encryption was made for another name than the request" })
+        return
+    }
     let ask = Ask { address: f.address.clone(), port: f.port, protocol: if f.secure { .Https } else { .Http }, host: r.host.clone(), method: r.method.clone(), path: plain_path(r.path) ?? "/", query: if r.query.len() > 0 { r.query[1..].clone() } else { "" }, headers: r.headers.clone() }
     let way = Gate.decide(ask)
     f.request_body = r.body.clone()
@@ -236,7 +255,7 @@ priv fn own_answer(mut f: Flow, status: u64, headers: str, page: str) {
 priv fn reason_of(status: u64) -> str {
     match status {
         301 => "Moved Permanently", 302 => "Found", 303 => "See Other", 307 => "Temporary Redirect", 308 => "Permanent Redirect",
-        400 => "Bad Request", 404 => "Not Found", 431 => "Request Header Fields Too Large", 500 => "Internal Server Error",
+        400 => "Bad Request", 404 => "Not Found", 421 => "Misdirected Request", 431 => "Request Header Fields Too Large", 500 => "Internal Server Error",
         501 => "Not Implemented", 502 => "Bad Gateway", 503 => "Service Unavailable", 505 => "HTTP Version Not Supported",
         _ => "Error",
     }

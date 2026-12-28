@@ -24,6 +24,9 @@ pub shareable service Hub {
     /// The names of services outside, whose addresses must be looked up.
     fn outside_names() -> Vec<str>;
     fn set_addresses(name: str, addresses: Vec<str>);
+    /// Says whether this server is on the internet itself. Then Nekyia opens no encryption. Returns
+    /// whether that is news.
+    fn set_public(public: bool) -> bool;
 }
 
 pub struct HubState {
@@ -34,6 +37,8 @@ pub struct HubState {
     faults: Vec<FaultRecord> = [],
     shut: Vec<ShutDoor> = [],
     turn: u64 = 0,
+    /// Until it is known, no encryption is opened.
+    public: Option<bool> = .None,
 }
 
 pub layer Hub.Live: Gate, Hub needs { std.sys.Clock, std.sys.Random } {
@@ -43,7 +48,7 @@ pub layer Hub.Live: Gate, Hub needs { std.sys.Clock, std.sys.Random } {
     fn decide(ask: Ask) -> Way { Shared.with_mutex<HubState, Way>(state) { mut s => decide_way(mut s, ask) } }
 
     fn may_open(_address: str, port: u16, host: str) -> bool {
-        Shared.with_mutex<HubState, bool>(state) { mut s => !allowed_names(s.boundary, host, port, .Https).is_empty() }
+        Shared.with_mutex<HubState, bool>(state) { mut s => s.public == .Some(false) && !allowed_names(s.boundary, host, port, .Https).is_empty() }
     }
 
     fn save_fault(host: str, method: str, path: str, fault: Fault) -> str {
@@ -87,6 +92,13 @@ pub layer Hub.Live: Gate, Hub needs { std.sys.Clock, std.sys.Random } {
     }
 
     fn set_addresses(name: str, addresses: Vec<str>) { Shared.with_mutex<HubState, ()>(state) { mut s => s.addresses.insert(name.clone(), addresses.clone()) } }
+    fn set_public(public: bool) -> bool {
+        Shared.with_mutex<HubState, bool>(state) { mut s =>
+            let news = s.public != .Some(public)
+            s.public = .Some(public)
+            news
+        }
+    }
 }
 
 priv fn free_hub(move state: Shared<Mutex<HubState>>) { Shared.release_mutex<HubState>(move state) }

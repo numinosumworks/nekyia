@@ -27,5 +27,5 @@ priv fn wrong_use() -> (u8, str) {
 
 priv fn run_serve(args: [str]) -> (u8, str) needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random } {
     let options = serve_options(args) catch { WrongUse {} => return wrong_use() }
-    provide { Log.Output, Hub.Live, Keeper.Live(options.folders.clone()) } { serve(options) }
+    provide { Log.Output, Hub.Live, Keeper.Live(options.folders.clone()), Certificates.Folder(options.folders.certificates.clone()) } { serve(options) }
 }

@@ -149,12 +149,42 @@ spec:
   listeners:
   - {{name: web, port: {WEB}, protocol: HTTP, hostname: "*.home.example"}}
   - {{name: sealed, port: {SEALED}, protocol: TLS, hostname: "*.home.example", tls: {{mode: Passthrough}}}}
+  - {{name: secure, port: {SEALED}, protocol: HTTPS, hostname: "*.home.example"}}
 """)
 write(routes + "/app.yaml", service_yaml("app", SERVICE) + route_yaml("app", "app.home.example", "app"))
 write(routes + "/dead.yaml", service_yaml("dead", DEAD) + route_yaml("dead", "dead.home.example", "dead"))
 write(routes + "/outside.yaml", service_yaml("outside", SERVICE) + route_yaml("outside", "app.other.example", "outside"))
 write(routes + "/sealed.yaml", service_yaml("sealed", TLS_SERVICE) + route_yaml("sealed", "tls.home.example", "sealed", "TLSRoute"))
 
+certificates = folder + "/certificates"
+os.makedirs(certificates)
+
+
+def make_certificate(name, names, expired=False, key="ec"):
+    """Puts a certificate with its key into the folder, as a tool like Sigillum would."""
+    base = folder + "/new-" + name
+    kind = ["-newkey", "rsa:2048"] if key == "rsa" else ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1"]
+    with open(base + ".ext", "w") as f: f.write("subjectAltName=" + ",".join("DNS:" + n for n in names))
+    subprocess.run(["openssl", "req", *kind, "-nodes", "-subj", "/CN=" + names[0], "-keyout", base + ".key", "-out", base + ".csr"], check=True, capture_output=True)
+    if not expired:
+        subprocess.run(["openssl", "x509", "-req", "-in", base + ".csr", "-signkey", base + ".key", "-days", "30", "-extfile", base + ".ext", "-out", base + ".crt"], check=True, capture_output=True)
+        return base
+    # Only this command can set both dates, in every version of OpenSSL.
+    open(base + ".db", "w").close()
+    with open(base + ".conf", "w") as f:
+        f.write(f"[ca]\ndefault_ca=c\n[c]\ndatabase={base}.db\nnew_certs_dir={folder}\nrand_serial=yes\ndefault_md=sha256\npolicy=p\n[p]\ncommonName=supplied\n")
+    subprocess.run(["openssl", "ca", "-batch", "-notext", "-selfsign", "-config", base + ".conf", "-in", base + ".csr", "-keyfile", base + ".key", "-extfile", base + ".ext",
+                    "-startdate", "20200101000000Z", "-enddate", "20200201000000Z", "-out", base + ".crt"], check=True, capture_output=True)
+    return base
+
+
+def use(base, name="home", key=None):
+    os.replace(shutil.copy(key or base + ".key", base + ".k"), f"{certificates}/{name}.key")
+    os.replace(shutil.copy(base + ".crt", base + ".c"), f"{certificates}/{name}.crt")
+
+
+first = make_certificate("first", ["*.home.example"])
+use(first)
 subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "2", "-subj", "/CN=tls.home.example",
                 "-addext", "subjectAltName=DNS:tls.home.example", "-keyout", folder + "/key.pem", "-out", folder + "/cert.pem"], check=True, capture_output=True)
 tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); tls.load_cert_chain(folder + "/cert.pem", folder + "/key.pem")
@@ -167,7 +197,7 @@ log = open(folder + "/log", "w+")
 
 def start():
     global running
-    running = subprocess.Popen([program, "serve", "--data", data, "--routes", routes, "--certificates", folder + "/none", "--listen", "127.0.0.1"], stderr=log, stdout=log)
+    running = subprocess.Popen([program, "serve", "--data", data, "--routes", routes, "--certificates", certificates, "--listen", "127.0.0.1"], stderr=log, stdout=log)
     for _ in range(100):
         try: return socket.create_connection(("127.0.0.1", WEB), 1).close()
         except OSError: time.sleep(0.1)
@@ -302,6 +332,69 @@ except (ssl.SSLError, OSError): refused = True
 check("an encrypted connection outside the boundary is refused", refused)
 raw(os.urandom(3000), SEALED, 2)
 
+# HTTPS that Nekyia opens itself.
+def https(name="app.home.example"):
+    """An encrypted connection, and the serial number of the certificate that Nekyia showed."""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT); context.check_hostname = False; context.verify_mode = ssl.CERT_NONE
+    s = context.wrap_socket(socket.create_connection(("127.0.0.1", SEALED), 5), server_hostname=name)
+    s.settimeout(20)
+    return s, hashlib.sha256(s.getpeercert(True)).hexdigest()
+
+
+def print_of(base):
+    return hashlib.sha256(ssl.PEM_cert_to_DER_cert(open(base + ".crt").read())).hexdigest()
+
+
+def https_status(host, name="app.home.example"):
+    try:
+        s, _ = https(name)
+        with s:
+            s.sendall(f"GET / HTTP/1.1\r\nHost: {host}\r\n\r\n".encode())
+            return int(s.recv(1000).split(b" ")[1])
+    except (OSError, IndexError): return 0
+
+
+check("HTTPS is opened with the certificate from the folder", https_status("app.home.example") == 200)
+check("the service hears that the visitor used HTTPS", "x-forwarded-proto: https" in seen[-1].lower())
+check("one encrypted connection cannot reach another name", https_status("dead.home.example") == 421)
+check("no HTTPS outside the boundary", https_status("app.other.example", "app.other.example") == 0)
+check("no HTTPS without a name", https_status("app.home.example", None) == 0)
+s, _ = https()
+with s:
+    s.sendall((b"PUT /up HTTP/1.1\r\n" + H + b"Content-Length: 20000000\r\n\r\n") + (PIECE * 20)[:20000000])
+    _, rest = read_start(s)
+    while len(rest) < 73: rest += s.recv(200)
+    s.sendall(b"GET /some HTTP/1.1\r\n" + H + b"\r\n")
+    _, back = read_start(s)
+    while len(back) < 3000000:
+        more = s.recv(1 << 16)
+        if not more: break
+        back += more
+check("20 MB up and 3 MB down over one HTTPS connection", rest.startswith(b"20000000 " + hashlib.sha256((PIECE * 20)[:20000000]).hexdigest().encode()) and back == (PIECE * 3)[:3000000])
+s, _ = https()
+with s:
+    s.sendall(b"GET /ws HTTP/1.1\r\n" + H + b"Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: a\r\n\r\n")
+    _, rest = read_start(s); s.sendall(frame(b"hello", True))
+    check("a WebSocket over HTTPS", read_frame(s, rest)[0] == b"hello")
+
+old, _ = https()
+second = make_certificate("second", ["*.home.example", "home.example"], key="rsa")
+use(second)
+check("a renewed certificate is used without a restart", soon(lambda: https()[1] == print_of(second)))
+old.sendall(b"GET / HTTP/1.1\r\n" + H + b"\r\n")
+check("an open connection survives the renewal", old.recv(100).startswith(b"HTTP/1.1 200")); old.close()
+for why, make in {
+    "a damaged certificate": lambda b: open(b + ".crt", "w").write("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"),
+    "a certificate with the key of another one": lambda b: shutil.copy(first + ".key", b + ".key"),
+    "an expired certificate": None,
+    "a certificate without the old names": None,
+}.items():
+    bad = make_certificate("bad", ["other.example"] if "names" in why else ["*.home.example", "home.example"], "expired" in why)
+    if make: make(bad)
+    use(bad); time.sleep(3)
+    check(why + " leaves the old one working", https()[1] == print_of(second) and https_status("app.home.example") == 200)
+use(second)
+
 messages = 0
 def websocket():
     global messages
@@ -392,6 +485,7 @@ write(routes + "/app.yaml", good)
 check("the repaired file is used again", soon(lambda: get("app.home.example") == 200))
 log.flush()
 check("the log says what is wrong", "ROUTE_FILE_DAMAGED" in open(folder + "/log").read() and "OUTSIDE_BOUNDARY" in open(folder + "/log").read())
+check("no key in the log or the saved files", not any("PRIVATE KEY" in open(p, errors="replace").read() for p in [folder + "/log", data + "/saved/files.json"]))
 for line in open(folder + "/log"):
     if not line.startswith("{"): check("every line of the log is JSON", False, line[:200]); break
 print(f"{len(failed)} failed", *failed, sep="\n  ")

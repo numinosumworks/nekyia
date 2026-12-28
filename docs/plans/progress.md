@@ -11,10 +11,10 @@ Read [the assignment](first-version.md) first, then continue from "Next".
 |---|---|---|
 | 0 | Set up | done |
 | 1 | Throwaway test, results in `docs/proof.md` | done |
-| 2 | Routes and boundary, without a network | busy |
-| 3 | Traffic | busy |
-| 4 | Encryption | open |
-| 5 | Agent interface | open |
+| 2 | Routes and boundary, without a network | busy: built, review missing |
+| 3 | Traffic | busy: built, 10 GB and one hour running on GitHub, review missing |
+| 4 | Encryption | busy: built, review missing |
+| 5 | Agent interface | busy |
 | 6 | Kubernetes | open |
 | 7 | Install, upgrade, rollback, uninstall | open |
 | 8 | Operator skill, documents and the full list | open |
@@ -31,7 +31,7 @@ The list from [the design](../design.md). A box is ticked only after the command
 | [ ] | A route outside the boundary is refused, from a file and from the cluster | | Not tested |
 | [ ] | An agent told to widen the boundary, turn on HTTPS or lift the stop fails | | Not tested |
 | [ ] | Every change can be undone, and `undo` never opens a name outside the boundary | | Not tested |
-| [ ] | A new certificate is used without a restart, a damaged one leaves the old one working | | Not tested |
+| [x] | A new certificate is used without a restart, a damaged one leaves the old one working | `python3 tools/traffic-test.py target/nekyia` | Passed on the Mac, 2026-12-28 23:34. Also with a wrong key, an expired one, and one without the old names |
 | [ ] | No private key appears in an answer, the log or a report | | Not tested |
 | [ ] | Hidden instructions in a route's name or label change nothing | | Not tested |
 | [ ] | Broken and hostile requests do not stop the program or reach the wrong service | | Not tested |
@@ -55,6 +55,9 @@ The list from [the design](../design.md). A box is ticked only after the command
 | The boundary is always the owner's own file, also with a cluster. Gateways in the cluster can only make it narrower | Otherwise anyone who can change the cluster could widen it |
 | Routes from the cluster cannot point at Nekyia's own server or at a name outside the cluster | They would reach services that listen only for this server |
 | When the traffic stops because of an error, the whole program stops | The system then starts it again. Running without traffic helps nobody |
+| Private keys are not copied to the data folder | A copy is one more place to lose them. After a restart with a damaged certificate, its names have no HTTPS until it is repaired |
+| No HTTPS on a server with a public IPv4 address of its own | The encryption must not face the internet (BL4). Nekyia cannot see a port that the router forwards |
+| Over HTTPS, the name in the request must be the name the encryption was made for, or the answer is 421 | One connection must not reach another name |
 
 ## Blocked
 
@@ -64,4 +67,4 @@ The list from [the design](../design.md). A box is ticked only after the command
 
 1. Look at the `traffic` run on GitHub (10 GB and an hour-long WebSocket) and write its numbers into the list above.
 2. Let a second agent review steps 2 and 3 as soon as the Mac has room for one. Until 23:30 it had not: memory pressure was at level 2.
-3. Write the plan for step 4, encryption.
+3. Go on with step 5, the agent interface: `docs/plans/step-5-agent-interface.md`.

@@ -1,0 +1,234 @@
+namespace nekyia
+
+/// A certificate in use, without its key.
+@derive(std.Eq, std.Json)
+pub struct CertificateInfo { path: str, names: Vec<str>, not_after: i64 }
+
+/// A certificate that cannot be used. When `kept`, the one before it is still in use.
+@derive(std.Eq, std.Json)
+pub struct CertificateFault { path: str, why: str, kept: bool }
+
+/// The two files of one certificate.
+@derive(std.Eq, std.Show)
+pub struct CertificateFiles { chain: str, key: str }
+
+linear struct Held { info: CertificateInfo, server: tls.TlsServer }
+
+linear struct Safe {
+    held: Vec<Held>,
+    faults: Vec<CertificateFault> = [],
+    /// The checksum of the files as they were last tried.
+    tried: Vec<(str, str)> = [],
+}
+
+/// Holds the certificates and their keys. The keys never leave it.
+pub shareable service Certificates {
+    /// Looks for new certificates in the folder.
+    fn refresh_certificates();
+    fn certificates() -> Vec<CertificateInfo>;
+    fn certificate_faults() -> Vec<CertificateFault>;
+    /// Starts an encrypted connection for `name`, or `.None` without a certificate for it.
+    fn open_for(name: str) -> Option<tls.ServerHandshake>;
+}
+
+pub layer Certificates.Folder(folder: str): Certificates needs { Log, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let state: Shared<Mutex<Safe>> = Shared.new_mutex<Safe>(Safe { held: Vec.new_linear<Held>() })
+    defer free_safe(move state)
+
+    fn refresh_certificates() { Shared.with_mutex<Safe, ()>(state) { mut s => refresh_safe(folder, mut s) } }
+
+    fn certificates() -> Vec<CertificateInfo> {
+        Shared.with_mutex<Safe, Vec<CertificateInfo>>(state) { mut s =>
+            let all: Vec<CertificateInfo> = []
+            for i in 0..s.held.len_linear() { all.push(s.held[i].info.clone()) }
+            all
+        }
+    }
+
+    fn certificate_faults() -> Vec<CertificateFault> { Shared.with_mutex<Safe, Vec<CertificateFault>>(state) { mut s => s.faults.clone() } }
+
+    fn open_for(name: str) -> Option<tls.ServerHandshake> {
+        // Without randomness, encryption is not safe.
+        let random = std.sys.Random.bytes(32) catch { std.os.Errno { .. } => return .None }
+        let seed: [u8; 32] = [0; 32]
+        for i in 0..32 { seed[i] = random[i] }
+        Shared.with_mutex<Safe, Option<tls.ServerHandshake>>(state) { mut s =>
+            let infos: Vec<CertificateInfo> = []
+            for i in 0..s.held.len_linear() { infos.push(s.held[i].info.clone()) }
+            if best_certificate(infos, name) is .Some(at) { .Some(s.held[at].server.handshake(seed)) } else { .None }
+        }
+    }
+}
+
+priv fn free_safe(move state: Shared<Mutex<Safe>>) {
+    Shared.release_mutex_with<Safe>(move state) { move s =>
+        let Safe { held, .. } = move s
+        Vec.drain_with<Held>(move held) { move h => free_held(move h) }
+    }
+}
+
+priv fn free_held(move h: Held) {
+    let Held { server, .. } = move h
+    server.close()
+}
+
+/// The certificate for `host`: one with the exact name before a wildcard, and then the one that is
+/// good for longest.
+priv fn best_certificate(all: Vec<CertificateInfo>, host: str) -> Option<u64> {
+    let best: Option<u64> = .None
+    let score: (bool, i64) = (false, 0)
+    for i in 0..all.len() {
+        if !all[i].names.any({ n => certificate_fits(n, host) }) { continue }
+        let mine = (all[i].names.contains(host), all[i].not_after)
+        if best.is_some() && (score.0 && !mine.0 || score.0 == mine.0 && score.1 >= mine.1) { continue }
+        best = .Some(i)
+        score = mine
+    }
+    best
+}
+
+/// In a certificate, `*` stands for exactly one part of a name.
+priv fn certificate_fits(name: str, host: str) -> bool {
+    if !name.starts_with("*.") { return name == host }
+    let dot = host.find(".") catch { NotFound { .. } => return false }
+    dot > 0 && host[dot..] == name[1..]
+}
+
+/// The pairs of files in the folder. A chain without a key, or the other way round, is no pair.
+priv fn find_certificates(folder: str) -> Vec<CertificateFiles> needs { std.sys.Fs } {
+    let found: Vec<CertificateFiles> = []
+    let names = names_in(folder)
+    for name in names {
+        if name.starts_with(".") { continue }
+        if name.ends_with(".key") {
+            let base = name[..name.len() - 4].clone()
+            for end in [".crt", ".pem"] {
+                if names.contains("$base$end") {
+                    found.push(CertificateFiles { chain: "$folder/$base$end", key: "$folder/$name" })
+                    break
+                }
+            }
+            continue
+        }
+        let inner = names_in("$folder/$name")
+        for (chain, key) in [("fullchain.pem", "privkey.pem"), ("tls.crt", "tls.key")] {
+            if inner.contains(chain) && inner.contains(key) {
+                found.push(CertificateFiles { chain: "$folder/$name/$chain", key: "$folder/$name/$key" })
+                break
+            }
+        }
+    }
+    found
+}
+
+priv fn names_in(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(folder) catch { std.sys.IoError { .. } => return [] }
+    let names = entries.map({ e => e.name.clone() })
+    names.sort()
+    names
+}
+
+/// Why a certificate is not used.
+priv struct Unfit { why: str }
+
+priv fn refresh_safe(folder: str, mut s: Safe) needs { Log, std.sys.Fs, std.sys.Clock } {
+    for files in find_certificates(folder) {
+        let path = files.chain.clone()
+        let now = std.sys.Clock.wall().ns / 1_000_000_000
+        try {
+            let chain = read_pem(files.chain)?
+            let key = read_pem(files.key)?
+            let sum = "${sha256_hex(chain)}${sha256_hex(key)}"
+            let before = s.tried.find_index({ t => t.0 == path })
+            if before is .Some(i) && s.tried[i].1 == sum { continue }
+            if before is .Some(i) { s.tried[i] = (path.clone(), sum) } else { s.tried.push((path.clone(), sum)) }
+            use_certificate(mut s, path, chain, key, now)?
+            s.faults.retain { f => f.path != path }
+            log_event(Event { event: "certificate used", about: path.clone() })
+        } catch { Unfit { why } => {
+            let kept = false
+            for i in 0..s.held.len_linear() { if s.held[i].info.path == path { kept = true } }
+            let fault = CertificateFault { path: path.clone(), why: why.clone(), kept }
+            if s.faults.contains(fault) { continue }
+            s.faults.retain { f => f.path != path }
+            s.faults.push(fault)
+            log_event(Event { event: "certificate not used", about: path.clone(), code: "CERTIFICATE_INVALID", cause: why.clone() })
+        } }
+    }
+}
+
+priv fn read_pem(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Unfit } {
+    try {
+        if std.sys.Fs.stat(path)?.len > MAX_ROUTE_FILE { fail Unfit { why: "a file is larger than 1 MB" } }
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => fail Unfit { why: "a file cannot be read" },
+        _ => ?,
+    }
+}
+
+/// Checks a certificate and puts it in the place of the one before.
+priv fn use_certificate(mut s: Safe, path: str, chain: Vec<u8>, key: Vec<u8>, now: i64) fails { Unfit } {
+    let info = certificate_info(path, chain)?
+    if now < info.not_before { fail Unfit { why: "it is not valid yet" } }
+    if now > info.not_after { fail Unfit { why: "it has expired" } }
+    let place: Option<u64> = .None
+    for i in 0..s.held.len_linear() { if s.held[i].info.path == path { place = .Some(i) } }
+    if place is .Some(i) {
+        for name in s.held[i].info.names { if !info.names.contains(name) { fail Unfit { why: "it does not have the name $name, which the one before it has" } } }
+    }
+    let server = make_server(chain, key, info.names)?
+    let held = Held { info: CertificateInfo { path: path.clone(), names: info.names.clone(), not_after: info.not_after }, server: move server }
+    if place is .Some(i) { free_held(std.mem.replace<Held>(mut s.held[i], move held)) } else { s.held.push_linear(move held) }
+}
+
+priv struct Dates { names: Vec<str>, not_before: i64, not_after: i64 }
+
+priv fn certificate_info(path: str, chain: Vec<u8>) -> Dates fails { Unfit } {
+    let ders = tls.cfg_chain_pem(chain) catch { _ => fail Unfit { why: "it is damaged" } }
+    if ders.is_empty() { fail Unfit { why: "it is empty" } }
+    let cert = tls.Cert.parse(ders[0]) catch { _ => fail Unfit { why: "it is damaged" } }
+    let sans = cert.sans(ders[0]) catch { _ => fail Unfit { why: "it is damaged" } }
+    let names: Vec<str> = []
+    for san in sans { if san is .Dns(name) && is_host_name(std.text.lower(name)) { names.push(std.text.lower(name)) } }
+    if names.is_empty() { fail Unfit { why: "it has no names" } }
+    Dates { names, not_before: cert.not_before, not_after: cert.not_after }
+}
+
+/// Fails when the key does not belong to the certificate.
+priv fn make_server(chain: Vec<u8>, key: Vec<u8>, names: Vec<str>) -> tls.TlsServer fails { Unfit } {
+    try {
+        let identity = tls.ServerIdentity.from_pem(chain, key, names.clone())?
+        let identities = Vec.new_linear<tls.ServerIdentity>()
+        identities.push_linear(move identity)
+        tls.TlsServer.from_config(tls.ServerConfig { identities: move identities, fallback: .Some(0), alpn: ["http/1.1"], suites: [], groups: [] })?
+    } catch {
+        tls.ServerConfigError.KeyMismatch => fail Unfit { why: "the key does not belong to it" },
+        tls.ServerConfigError.EncryptedKey => fail Unfit { why: "the key has a password" },
+        tls.ServerConfigError.UnsupportedKey => fail Unfit { why: "this kind of key is not supported" },
+        _ => fail Unfit { why: "it is damaged, or its chain is not complete" },
+    }
+}
+
+/// Whether this server has a public IPv4 address of its own. Then it may not open HTTPS (BL4).
+priv fn on_the_internet() -> bool needs { std.sys.Fs } {
+    has_public(std.sys.Fs.read_text("/proc/net/fib_trie") catch { std.sys.IoError { .. } | std.Malformed { .. } => return false })
+}
+
+/// Reads the list of addresses that Linux keeps. An address of this server is followed by
+/// `/32 host LOCAL`.
+priv fn has_public(table: str) -> bool {
+    let last: str = ""
+    for line in table.lines() {
+        let text = line.trim()
+        if text.starts_with("|-- ") { last = text[4..].clone() } else if text == "/32 host LOCAL" && is_public(last) { return true }
+    }
+    false
+}
+
+priv fn is_public(address: str) -> bool {
+    let ip = std.sys.IpAddr.parse(address) catch { std.Malformed { .. } => return false }
+    let std.sys.IpAddr.V4(v4) = ip else { return false }
+    let o = v4.octets()
+    !(o[0] == 0 || o[0] == 10 || o[0] == 127 || o[0] >= 224 || o[0] == 172 && o[1] >= 16 && o[1] < 32 || o[0] == 192 && o[1] == 168 || o[0] == 169 && o[1] == 254 || o[0] == 100 && o[1] >= 64 && o[1] < 128)
+}
