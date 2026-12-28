@@ -1,0 +1,223 @@
+namespace nekyia
+
+/// One statement in the status of an object, as Kubernetes writes it.
+@derive(std.Eq, std.Json)
+struct Condition {
+    @std.Json(rename: "type")
+    kind: str,
+    status: str,
+    reason: str,
+    message: str = "",
+    observedGeneration: u64 = 0,
+    /// When `status` changed last.
+    lastTransitionTime: str,
+}
+
+@derive(std.Eq, std.Json)
+struct ParentName {
+    group: str,
+    kind: str,
+    @std.Json(rename: "namespace", omit_empty)
+    space: str = "",
+    name: str,
+    @std.Json(omit_empty)
+    sectionName: str = "",
+    @std.Json(omit_empty)
+    port: Option<u16> = .None,
+}
+
+@derive(std.Eq, std.Json)
+struct ParentState { parentRef: ParentName, controllerName: str, conditions: Vec<Condition> }
+
+@derive(std.Eq, std.Json)
+struct RouteKind { group: str, kind: str }
+
+@derive(std.Eq, std.Json)
+struct ListenerState { name: str, supportedKinds: Vec<RouteKind>, attachedRoutes: u64, conditions: Vec<Condition> }
+
+@derive(std.Eq, std.Json)
+struct AddressState {
+    @std.Json(rename: "type")
+    kind: str,
+    value: str,
+}
+
+/// What Nekyia writes into a status, apart from what others wrote there.
+@derive(std.Eq, std.Json)
+struct OwnState { addresses: Vec<AddressState> = [], conditions: Vec<Condition> = [], listeners: Vec<ListenerState> = [] }
+
+/// What the status of a Gateway depends on besides the cluster.
+struct StatusFacts {
+    /// The address of this server, for Gateways without one of their own.
+    address: str = "",
+    boundary: Vec<Allowed> = [],
+    /// The folders with a certificate in use.
+    certificates: Vec<str> = [],
+}
+
+/// A status to write into the cluster.
+struct StatusWrite { path: str, body: str }
+
+/// The status of everything that is Nekyia's, where it is not in the cluster yet.
+fn status_writes(c: Cluster, world: World, table: Table, facts: StatusFacts, now: str) -> Vec<StatusWrite> {
+    let writes: Vec<StatusWrite> = []
+    for item in c.items {
+        // A status that cannot be read is left alone, so that nothing of another program is lost.
+        let status = new_status(item, world, table, facts, now) catch { std.json.Bad { .. } => continue }
+        if status is .Some(text) { writes.push(StatusWrite { path: "${item.path}/status", body: "{\"metadata\":{\"resourceVersion\":${std.json.encode(item.version)}},\"status\":$text}" }) }
+    }
+    writes
+}
+
+fn new_status(item: ClusterItem, world: World, table: Table, facts: StatusFacts, now: str) -> Option<str> fails { std.json.Bad } {
+    match item.kind {
+        "GatewayClass" => if world.classes.any({ k => k.name == item.id.name && k.controller == CONTROLLER }) { class_status(item, now)? } else { .None },
+        "Gateway" => match world.gateways.find({ g => g.meta.id == item.id && is_own(world, g) }) {
+            .Some(g) => gateway_status(item, world, table, g, facts, now)?,
+            .None => .None,
+        },
+        _ => route_status(item, table.verdicts.filter({ v => v.source == .Cluster && v.route == item.id && v.tls == (item.kind == "TLSRoute") }), now)?,
+    }
+}
+
+/// A condition that keeps its time while its status stays the same.
+fn condition(kind: str, good: bool, why: (str, str), generation: u64, old: Vec<Condition>, now: str) -> Condition {
+    let status: str = if good { "True" } else { "False" }
+    let since: str = now.clone()
+    for o in old { if o.kind == kind && o.status == status { since = o.lastTransitionTime.clone() } }
+    Condition { kind: kind.clone(), status, reason: why.0.clone(), message: why.1.clone(), observedGeneration: generation, lastTransitionTime: since }
+}
+
+/// The members of the list `key` in a status: those for which `is_ours` says so, and the others as text.
+fn split_list(status: str, key: str, is_ours: fn(std.json.Cursor) -> bool) -> (Vec<str>, Vec<str>) fails { std.json.Bad } {
+    let ours: Vec<str> = []
+    let others: Vec<str> = []
+    let bytes = std.bytes.of_str(status)
+    if std.json.Cursor.new(bytes).opt_field(key)? is .Some(found) {
+        let list = found
+        while list.next_elem()? is .Some(one) { if is_ours(one) { ours.push(text_of_json(one.raw()?)) } else { others.push(text_of_json(one.raw()?)) } }
+    }
+    (ours, others)
+}
+
+fn is_our_parent(c: std.json.Cursor) -> bool { (c.str_or("controllerName", "") ?? "") == CONTROLLER }
+
+fn is_our_condition(c: std.json.Cursor) -> bool {
+    let kind = c.str_or("type", "") ?? ""
+    kind == "Accepted" || kind == "Programmed"
+}
+
+fn old_state(status: str) -> OwnState { std.json.decode<OwnState>(status) ?? OwnState {} }
+
+fn class_status(item: ClusterItem, now: str) -> Option<str> fails { std.json.Bad } {
+    let old = old_state(item.status).conditions.filter { o => o.kind == "Accepted" }
+    let new = [condition("Accepted", true, ("Accepted", "Nekyia serves the Gateways of this class"), item.generation, old, now)]
+    if new == old { return .None }
+    let others = split_list(item.status, "conditions", is_our_condition)?.1
+    others.push(std.json.encode(new[0]))
+    .Some("{\"conditions\":[${std.text.join(others, ",")}]}")
+}
+
+fn route_status(item: ClusterItem, verdicts: Vec<Verdict>, now: str) -> Option<str> fails { std.json.Bad } {
+    let (mine, others) = split_list(item.status, "parents", is_our_parent)?
+    let old: Vec<ParentState> = []
+    for text in mine { if (try std.json.decode<ParentState>(text)) is .Ok(p) { old.push(p.clone()) } }
+    let new: Vec<ParentState> = []
+    for v in verdicts {
+        let name = ParentName { group: v.parent.ref.group.clone(), kind: v.parent.ref.kind.clone(), space: v.parent.ref.space.clone(), name: v.parent.ref.name.clone(), sectionName: v.parent.section.clone(), port: v.parent.port }
+        let before = old.find({ o => o.parentRef == name }).map { move o => o.conditions.clone() }
+        let had: Vec<Condition> = before ?? []
+        let state = ParentState { parentRef: name, controllerName: CONTROLLER, conditions: [
+            condition("Accepted", v.accepted == "Accepted", (v.accepted.clone(), accepted_text(v)), v.generation, had, now),
+            condition("ResolvedRefs", v.resolved == "ResolvedRefs", (v.resolved.clone(), resolved_text(v.resolved)), v.generation, had, now),
+        ] }
+        if !new.contains(state) { new.push(state) }
+    }
+    if new == old && mine.len() == old.len() { return .None }
+    for n in new { others.push(std.json.encode(n)) }
+    .Some("{\"parents\":[${std.text.join(others, ",")}]}")
+}
+
+fn accepted_text(v: Verdict) -> str {
+    if v.accepted == "Accepted" && v.outside.is_empty() { return "Nekyia serves this route" }
+    if v.outside.is_empty() { return "Nekyia does not serve this route: ${refusal_text(v)}" }
+    let name = v.outside[0].split(":")[0].clone()
+    "${if v.accepted == "Accepted" { "Nekyia serves a part of this route. " } else { "" }}The owner has not allowed ${std.text.join(v.outside, ", ")}. The owner can do that with sudo nekyia allow ${shell_word(name)}"
+}
+
+fn resolved_text(reason: str) -> str {
+    match reason {
+        "ResolvedRefs" => "All services were found",
+        "InvalidKind" => "Nekyia sends requests only to a Service",
+        "RefNotPermitted" => "No ReferenceGrant allows the service in the other namespace",
+        _ => "A service, or its port, does not exist or cannot be used",
+    }
+}
+
+fn is_true(c: Condition, kind: str) -> bool { c.kind == kind && c.status == "True" }
+
+fn gateway_status(item: ClusterItem, world: World, table: Table, g: Gateway, facts: StatusFacts, now: str) -> Option<str> fails { std.json.Bad } {
+    let old = old_state(item.status)
+    let listeners = listener_states(world, table, g, facts, old.listeners, item.generation, now)
+    let accepted = listeners.filter({ l => l.conditions.any({ c => is_true(c, "Accepted") }) }).len()
+    let running = listeners.filter({ l => l.conditions.any({ c => is_true(c, "Programmed") }) }).len()
+    let why = if g.listeners.is_empty() { ("UnsupportedAddress", "Nekyia gives out the addresses itself, and serves no Gateway that asks for one") } else if accepted < listeners.len() { ("ListenersNotValid", "Nekyia cannot serve every listener") } else { ("Accepted", "Nekyia serves this Gateway") }
+    let mine = old.conditions.filter { o => o.kind == "Accepted" || o.kind == "Programmed" }
+    let address = if g.addresses.is_empty() { facts.address.clone() } else { g.addresses[0].clone() }
+    let new = OwnState {
+        addresses: if address == "" || g.listeners.is_empty() { [] } else { [AddressState { kind: "IPAddress", value: address }] },
+        conditions: [
+            condition("Accepted", accepted > 0, why, item.generation, mine, now),
+            condition("Programmed", running > 0, if running > 0 { ("Programmed", "At least one listener takes requests") } else { ("Invalid", "No listener takes requests") }, item.generation, mine, now),
+        ],
+        listeners,
+    }
+    if new == (OwnState { conditions: mine, ..old }) { return .None }
+    let conditions = split_list(item.status, "conditions", is_our_condition)?.1
+    for c in new.conditions { conditions.push(std.json.encode(c)) }
+    .Some("{\"addresses\":${std.json.encode(new.addresses)},\"conditions\":[${std.text.join(conditions, ",")}],\"listeners\":${std.json.encode(new.listeners)}}")
+}
+
+/// The state of each listener of a Gateway.
+fn listener_states(world: World, table: Table, g: Gateway, facts: StatusFacts, old: Vec<ListenerState>, generation: u64, now: str) -> Vec<ListenerState> {
+    let states: Vec<ListenerState> = []
+    for l in g.listeners {
+        let before = old.find({ o => o.name == l.name }).map { move o => o.conditions.clone() }
+        let had: Vec<Condition> = before ?? []
+        let kind: str = if l.protocol == .Some(.Tls) { "TLSRoute" } else { "HTTPRoute" }
+        let accepted: (str, str) = ("Accepted", "Nekyia can serve this listener")
+        if l.protocol.is_none() { accepted = ("UnsupportedProtocol", "Nekyia serves HTTP, HTTPS and TLS") }
+        if l.protocol == .Some(.Tls) && !l.passthrough { accepted = ("UnsupportedValue", "Nekyia passes TLS on unopened, so mode must be Passthrough") }
+        let kinds: Vec<RouteKind> = []
+        if l.protocol.is_some() && (l.kinds.is_empty() || l.kinds.any({ k => k.kind == kind && k.group == GATEWAY_GROUP })) { kinds.push(RouteKind { group: GATEWAY_GROUP, kind: kind.clone() }) }
+        let resolved: (str, str) = ("ResolvedRefs", "Everything this listener names was found")
+        if l.protocol == .Some(.Https) { resolved = certificate_state(world, g, l, facts) }
+        if l.kinds.any({ k => k.kind != kind || k.group != GATEWAY_GROUP }) { resolved = ("InvalidRouteKinds", "This listener takes only $kind") }
+        let running: (str, str) = ("Programmed", "This listener takes requests")
+        if resolved.0 != "ResolvedRefs" || accepted.0 != "Accepted" { running = ("Invalid", "This listener is not valid") }
+        if l.protocol is .Some(p) && running.0 == "Programmed" && allowed_names(facts.boundary, l.host, l.port, p).is_empty() { running = ("OutsideBoundary", "The owner has not allowed ${if l.host == "" { "any name" } else { l.host.clone() }} on port ${l.port}") }
+        let attached: Vec<(Id, bool)> = []
+        for v in table.verdicts { if v.source == .Cluster && v.gateway == g.meta.id && v.listeners.contains(l.name) && !attached.any({ a => a.0 == v.route && a.1 == v.tls }) { attached.push((v.route.clone(), v.tls)) } }
+        states.push(ListenerState { name: l.name.clone(), supportedKinds: kinds, attachedRoutes: attached.len(), conditions: [
+            condition("Accepted", accepted.0 == "Accepted", accepted, generation, had, now),
+            condition("Programmed", running.0 == "Programmed", running, generation, had, now),
+            condition("ResolvedRefs", resolved.0 == "ResolvedRefs", resolved, generation, had, now),
+        ] })
+    }
+    states
+}
+
+/// The namespace of what a Gateway names.
+fn space_of(r: Ref, g: Gateway) -> str { if r.space == "" { g.meta.id.space.clone() } else { r.space.clone() } }
+
+/// Nekyia cannot read Secrets. A Secret stands for a folder with the same certificate.
+fn certificate_state(world: World, g: Gateway, l: Listener, facts: StatusFacts) -> (str, str) {
+    for r in l.certificates {
+        if r.group != "" || r.kind != "Secret" { return ("InvalidCertificateRef", "A certificate must be a Secret") }
+        let space = space_of(r, g)
+        if !is_granted(world, "Gateway", g.meta.id.space, r, space) { return ("RefNotPermitted", "No ReferenceGrant allows the Secret in the other namespace") }
+        let folder = "${space}_${r.name}"
+        if !facts.certificates.contains(folder) { return ("InvalidCertificateRef", "Nekyia reads no Secrets. Put the certificate and its key in the folder $folder of its certificates") }
+    }
+    ("ResolvedRefs", "The certificates are in use")
+}

@@ -153,6 +153,7 @@ fn status_text(r: StatusReport) -> str {
     if r.boundary.is_empty() { lines.push("The owner has not allowed any name yet. Next: sudo nekyia allow NAME (owner)") }
     for a in r.boundary { lines.push("Allowed: ${a.name} on port ${a.port}, ${a.traffic}") }
     for c in r.certificates { lines.push("Certificate for ${quoted(std.text.join(c.names, ", "))}: ${c.days_left} days left") }
+    if r.cluster != "" { lines.push("Cluster: ${r.cluster}") }
     if r.paused is .Some(p) { lines.push("Changes are paused${if p.since == "" { "" } else { " since ${quoted(p.since)} by ${quoted(p.by)}" }}. Traffic continues. Next: ${next_text(p.next)}") }
     lines.push(if r.changes_left is .Some(left) { "Changes left this hour: $left of ${r.change_limit}" } else { "No changes are possible, because changes.log cannot be read" })
     for f in r.faults { lines.push(fault_text(f)) }

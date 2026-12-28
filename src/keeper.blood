@@ -7,8 +7,17 @@ pub struct Known {
     boundary_fault: str = "",
     files: Vec<UsedFile> = [],
     faults: Vec<FileFault> = [],
+    /// The files, and then the cluster, if there is one.
     worlds: Vec<World> = [],
+    cluster: Vec<ClusterList> = [],
+    /// Why the cluster cannot be read, or empty. Then its saved routes stay in use.
+    cluster_fault: str = "",
+    /// Addresses for Gateways of the cluster, and which Gateway has which.
+    pool: Vec<str> = [],
+    given: Vec<(Id, str)> = [],
     table: Table = Table {},
+    /// Whether the files were read once.
+    is_loaded: bool = false,
     /// Which files Nekyia wrote again, and when, on the clock that nobody can set.
     repairs: Vec<(str, u64)> = [],
 }
@@ -49,6 +58,13 @@ pub shareable service Keeper {
     fn start();
     /// Looks whether anything changed, and uses it.
     fn refresh();
+    /// Uses what was read from the cluster.
+    fn use_cluster(lists: Vec<ClusterList>) fails { Damaged };
+    /// Says why the cluster cannot be read, or nothing when it can.
+    fn set_cluster_fault(why: str);
+    fn cluster_fault() -> str;
+    /// Gives each Gateway of the cluster an address of its own.
+    fn set_pool(addresses: Vec<str>);
     fn known() -> Known;
 }
 
@@ -59,9 +75,25 @@ pub layer Keeper.Live(folders: Folders): Keeper needs { Hub, Log, std.sys.Fs, st
     fn start() {
         Shared.with_mutex<Known, ()>(state) { mut k =>
             k.files = read_used(folders)
+            let lists = read_cluster(folders)
+            // Nothing is served from a copy that cannot be read. The cluster has it still.
+            if !lists.is_empty() { add_cluster(mut k, lists) ?? () }
             refresh_known(folders, mut k)
         }
     }
+
+    fn use_cluster(lists: Vec<ClusterList>) fails { Damaged } {
+        let fault = Shared.with_mutex<Known, Option<Damaged>>(state) { mut k => (try use_lists(folders, mut k, lists)).err() }
+        if fault is .Some(f) { fail f }
+    }
+
+    fn cluster_fault() -> str { Shared.with_mutex<Known, str>(state) { mut k => k.cluster_fault.clone() } }
+
+    fn set_cluster_fault(why: str) {
+        Shared.with_mutex<Known, ()>(state) { mut k => k.cluster_fault = why.clone() }
+    }
+
+    fn set_pool(addresses: Vec<str>) { Shared.with_mutex<Known, ()>(state) { mut k => k.pool = addresses.clone() } }
 
     fn refresh() { Shared.with_mutex<Known, ()>(state) { mut k => refresh_known(folders, mut k) } }
 
@@ -73,7 +105,7 @@ priv fn free_known(move state: Shared<Mutex<Known>>) { Shared.release_mutex<Know
 priv fn refresh_known(folders: Folders, mut k: Known) needs { Hub, Log, std.sys.Fs, std.sys.Clock } {
     let paused = read_pause(folders.data).is_some()
     // During the stop, only a start needs the routes, and then the saved ones count.
-    if paused && k.worlds.len() > 0 { return }
+    if paused && k.is_loaded { return }
     let boundary = k.boundary.clone()
     let fault: str = ""
     let before: Vec<Gateway> = k.worlds.get_cloned(0).map({ move w => w.gateways.clone() }) ?? []
@@ -85,7 +117,7 @@ priv fn refresh_known(folders: Folders, mut k: Known) needs { Hub, Log, std.sys.
     let loaded = if paused { load_used(k.files) } else { load_files(folders, k.files) }
     if !paused { repair_files(folders, mut k, mut loaded) }
     let same = gateways == before && boundary == k.boundary && fault == k.boundary_fault && loaded.files == k.files && loaded.faults == k.faults
-    if same && k.worlds.len() > 0 { return }
+    if same && k.is_loaded { return }
     if loaded.files != k.files {
         try { save_used(folders, loaded.files)? } catch { std.sys.IoError { path, .. } => log_event(Event { event: "routes not saved", about: path.clone(), code: "STORE_FAILED" }) }
     }
@@ -93,19 +125,43 @@ priv fn refresh_known(folders: Folders, mut k: Known) needs { Hub, Log, std.sys.
     if fault.len() > 0 && fault != k.boundary_fault { log_event(Event { event: "boundary not used", about: "gateway.yaml", code: "BOUNDARY_DAMAGED", cause: fault.clone() }) }
     let world = loaded.world.clone()
     world.gateways = gateways
-    let table = build_table(boundary, [world.clone()])
+    k.boundary = boundary
+    k.boundary_fault = fault
+    k.files = loaded.files.clone()
+    k.faults = loaded.faults.clone()
+    if k.worlds.is_empty() { k.worlds.push(move world) } else { k.worlds[0] = move world }
+    k.is_loaded = true
+    use_worlds(mut k)
+}
+
+/// Makes the table again, and tells what changed in it.
+priv fn use_worlds(mut k: Known) needs { Hub, Log, std.sys.Clock } {
+    let table = build_table(k.boundary, k.worlds)
     for v in table.verdicts {
         let before = k.table.verdicts.find_index({ o => o.source == v.source && o.tls == v.tls && o.route == v.route && o.parent == v.parent })
         if before is .Some(i) && k.table.verdicts[i].accepted == v.accepted && k.table.verdicts[i].hosts == v.hosts { continue }
         log_event(Event { event: if v.accepted == "Accepted" { "route served" } else { "route not served" }, about: "${v.route.space}/${v.route.name}", code: if v.accepted == "OutsideBoundary" { "OUTSIDE_BOUNDARY" } else if v.accepted == "Accepted" { "" } else { "ROUTE_REFUSED" }, cause: if v.accepted == "Accepted" { "" } else { v.accepted.clone() } })
     }
-    k.boundary = boundary
-    k.boundary_fault = fault
-    k.files = loaded.files.clone()
-    k.faults = loaded.faults.clone()
-    k.worlds = [move world]
     Hub.use_table(table, k.boundary)
     k.table = table
+}
+
+/// Puts the cluster beside the files. When a list cannot be read, everything stays as it was.
+priv fn add_cluster(mut k: Known, lists: Vec<ClusterList>) fails { Damaged } {
+    let given = give_addresses(k.given, k.pool, cluster_world(lists, [])?)
+    let world = cluster_world(lists, given)?
+    // Without files yet, their place must still come first.
+    if k.worlds.is_empty() { k.worlds.push(World { source: .Files }) }
+    if k.worlds.len() < 2 { k.worlds.push(move world) } else { k.worlds[1] = move world }
+    k.given = given
+    k.cluster = lists.clone()
+}
+
+priv fn use_lists(folders: Folders, mut k: Known, lists: Vec<ClusterList>) needs { Hub, Log, std.sys.Fs, std.sys.Clock } fails { Damaged } {
+    if lists == k.cluster || read_pause(folders.data).is_some() { return }
+    add_cluster(mut k, lists)?
+    try { save_cluster(folders, lists)? } catch { std.sys.IoError { path, .. } => log_event(Event { event: "routes not saved", about: path.clone(), code: "STORE_FAILED" }) }
+    use_worlds(mut k)
 }
 
 /// Looks for changed files until the program stops.

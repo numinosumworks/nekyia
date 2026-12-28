@@ -1,0 +1,187 @@
+namespace nekyia
+
+const CLASSES: str = r#"{"kind":"GatewayClassList","apiVersion":"gateway.networking.k8s.io/v1","metadata":{"resourceVersion":"9"},"items":[{"metadata":{"name":"nekyia","generation":1,"resourceVersion":"1"},"spec":{"controllerName":"numinosumworks.github.io/nekyia"}},{"metadata":{"name":"other","generation":1,"resourceVersion":"2"},"spec":{"controllerName":"example.com/other"}}]}"#
+
+const SERVICES: str = r#"{"kind":"ServiceList","apiVersion":"v1","items":[{"metadata":{"name":"photos","namespace":"web","annotations":{"note":"password-in-a-note"},"managedFields":[{"manager":"kubectl"}]},"spec":{"ports":[{"port":80}]}}]}"#
+
+const SLICES: str = r#"{"kind":"EndpointSliceList","apiVersion":"discovery.k8s.io/v1","items":[{"metadata":{"name":"photos-1","namespace":"web","labels":{"kubernetes.io/service-name":"photos"}},"addressType":"IPv4","ports":[{"name":"","port":8080}],"endpoints":[{"addresses":["10.42.0.7"],"conditions":{"ready":true}}]}]}"#
+
+priv fn gateways(class: str, listeners: str, status: str) -> str {
+    "{\"kind\":\"GatewayList\",\"apiVersion\":\"gateway.networking.k8s.io/v1\",\"items\":[{\"metadata\":{\"name\":\"home\",\"namespace\":\"web\",\"generation\":3,\"resourceVersion\":\"30\"},\"spec\":{\"gatewayClassName\":\"$class\",\"listeners\":[$listeners]},\"status\":$status}]}"
+}
+
+priv fn routes(host: str, status: str) -> str {
+    "{\"kind\":\"HTTPRouteList\",\"apiVersion\":\"gateway.networking.k8s.io/v1\",\"items\":[{\"metadata\":{\"name\":\"photos\",\"namespace\":\"web\",\"generation\":2,\"resourceVersion\":\"20\"},\"spec\":{\"parentRefs\":[{\"group\":\"gateway.networking.k8s.io\",\"kind\":\"Gateway\",\"name\":\"home\"}],\"hostnames\":[\"$host\"],\"rules\":[{\"backendRefs\":[{\"kind\":\"Service\",\"name\":\"photos\",\"port\":80}]}]},\"status\":$status}]}"
+}
+
+const HTTP: str = r#"{"name":"http","port":80,"protocol":"HTTP"}"#
+
+/// The lists of one cluster, as the program keeps them.
+priv fn cluster_of(texts: Vec<str>) -> Cluster fails { std.json.Bad } {
+    let c = Cluster {}
+    for t in texts { add_list(mut c, std.bytes.of_str(t))? }
+    c
+}
+
+priv fn cluster_table(c: Cluster, boundary: Vec<Allowed>) -> (World, Table) fails { Damaged } {
+    let world = cluster_world(c.lists, [])?
+    let table = build_table(boundary, [world.clone()])
+    (move world, move table)
+}
+
+const HOMES: str = "*.home.example"
+
+priv fn home_boundary() -> Vec<Allowed> { [Allowed { host: HOMES, port: 80, protocol: .Http }] }
+
+const TIME: str = "2026-01-01T00:00:00Z"
+
+test "the lists of a cluster are kept without notes that can hold secrets" {
+    let c = cluster_of([CLASSES, gateways("nekyia", HTTP, "{}"), routes("photos.home.example", "{}"), SERVICES, SLICES])?
+    for l in c.lists { assert !l.text.contains("password-in-a-note") && !l.text.contains("managedFields") && !l.text.contains("resourceVersion") }
+    let (world, table) = cluster_table(c, home_boundary())?
+    assert world.damaged.is_empty() && table.entries.len() == 1
+    assert table.served[0].choices[0].targets == [Target { host: "10.42.0.7", port: 8080 }]
+}
+
+test "the cluster cannot widen the boundary" {
+    let wide = r#"{"name":"all","port":80,"protocol":"HTTP"},{"name":"other","port":8080,"protocol":"HTTP"}"#
+    let c = cluster_of([CLASSES, gateways("nekyia", wide, "{}"), routes("photos.other.example", "{}"), SERVICES, SLICES])?
+    let (world, table) = cluster_table(c, home_boundary())?
+    assert table.entries.is_empty() && table.verdicts[0].accepted == "OutsideBoundary"
+    let writes = status_writes(c, world, table, StatusFacts {}, TIME)
+    let .Some(w) = writes.find { w => w.path.contains("/httproutes/") } else { assert false; return }
+    assert w.path == "/apis/gateway.networking.k8s.io/v1/namespaces/web/httproutes/photos/status"
+    assert w.body.contains("\"status\":\"False\"") && w.body.contains("OutsideBoundary") && w.body.contains("sudo nekyia allow photos.other.example")
+    assert w.body.starts_with("{\"metadata\":{\"resourceVersion\":\"20\"}")
+}
+
+test "a Gateway of the cluster cannot choose at which address Nekyia listens" {
+    let list = gateways("nekyia", HTTP, "{}").replace("\"listeners\"", "\"addresses\":[{\"value\":\"203.0.113.9\"}],\"listeners\"")
+    let c = cluster_of([CLASSES, list, routes("photos.home.example", "{}"), SERVICES, SLICES])?
+    let (world, table) = cluster_table(c, home_boundary())?
+    assert !table.entries.any { e => e.address == "203.0.113.9" }
+    let writes = status_writes(c, world, table, StatusFacts {}, TIME)
+    assert writes.any { w => w.path.ends_with("/gateways/home/status") && w.body.contains("UnsupportedAddress") }
+}
+
+test "the Gateways of other programs get no status and no route" {
+    let c = cluster_of([CLASSES, gateways("other", HTTP, "{}"), routes("photos.home.example", "{}"), SERVICES, SLICES])?
+    let (world, table) = cluster_table(c, home_boundary())?
+    assert table.entries.is_empty()
+    let writes = status_writes(c, world, table, StatusFacts {}, TIME)
+    assert writes.len() == 1 && writes[0].path.ends_with("/gatewayclasses/nekyia/status")
+}
+
+test "what other programs wrote into a status stays, and nothing is written twice" {
+    let foreign = r#"{"parentRef":{"name":"else"},"controllerName":"example.com/other","conditions":[{"type":"Accepted","status":"True","reason":"Accepted","message":"","lastTransitionTime":"2020-01-01T00:00:00Z"}]}"#
+    let c = cluster_of([CLASSES, gateways("nekyia", HTTP, r#"{"conditions":[{"type":"example.com/Seen","status":"True","reason":"Seen","message":"m","lastTransitionTime":"2020-01-01T00:00:00Z"}]}"#), routes("photos.home.example", "{\"parents\":[$foreign]}"), SERVICES, SLICES])?
+    let (world, table) = cluster_table(c, home_boundary())?
+    let facts = StatusFacts { address: "192.168.1.2" }
+    let writes = status_writes(c, world, table, facts, TIME)
+    assert writes.len() == 3
+    for w in writes {
+        if w.path.contains("/httproutes/") { assert w.body.contains("example.com/other") && w.body.contains("\"controllerName\":\"numinosumworks.github.io/nekyia\"") }
+        if w.path.contains("/gateways/") { assert w.body.contains("example.com/Seen") && w.body.contains("192.168.1.2") && w.body.contains("\"attachedRoutes\":1") }
+    }
+    // The cluster gives back what was written. Then there is nothing to write, also not later.
+    let after = c.clone()
+    for i in 0..after.items.len() { for w in writes { if w.path == "${after.items[i].path}/status" { after.items[i].status = status_part(w.body) } } }
+    assert status_writes(after, world, table, facts, "2027-01-01T00:00:00Z").is_empty()
+    // A change of the cause keeps the time at which the state itself changed.
+    let outside = build_table([], [world.clone()])
+    let changed = status_writes(after, world, outside, facts, "2027-01-01T00:00:00Z")
+    let .Some(w) = changed.find { w => w.path.contains("/httproutes/") } else { assert false; return }
+    assert w.body.contains("2027-01-01T00:00:00Z") && w.body.contains("2026-01-01T00:00:00Z")
+}
+
+/// The object `status` out of a body that Nekyia wrote.
+priv fn status_part(body: str) -> str {
+    let at = body.find("\"status\":{") ?? 0
+    body[at + 9..body.len() - 1].clone()
+}
+
+test "a listener says what is wrong with it" {
+    let listeners = r#"{"name":"tcp","port":99,"protocol":"TCP"},{"name":"end","port":443,"protocol":"TLS","tls":{"mode":"Terminate"}},{"name":"kinds","port":80,"protocol":"HTTP","allowedRoutes":{"kinds":[{"kind":"GRPCRoute"},{"kind":"HTTPRoute"}]}},{"name":"https","port":443,"protocol":"HTTPS","tls":{"certificateRefs":[{"name":"photos"}]}},{"name":"far","port":443,"protocol":"HTTPS","tls":{"certificateRefs":[{"name":"photos","namespace":"secret"}]}},{"name":"map","port":443,"protocol":"HTTPS","tls":{"certificateRefs":[{"kind":"ConfigMap","name":"photos"}]}}"#
+    let c = cluster_of([CLASSES, gateways("nekyia", listeners, "{}"), SERVICES, SLICES])?
+    let (world, table) = cluster_table(c, home_boundary())?
+    let found = listener_states(world, table, world.gateways[0], StatusFacts {}, [], 3, TIME)
+    let reasons = found.map { l => std.text.join(l.conditions.map({ k => "${k.kind}=${k.reason}" }), " ") }
+    assert reasons[0].contains("Accepted=UnsupportedProtocol") && found[0].supportedKinds.is_empty()
+    assert reasons[1].contains("Accepted=UnsupportedValue")
+    assert reasons[2].contains("ResolvedRefs=InvalidRouteKinds") && found[2].supportedKinds.len() == 1
+    assert reasons[3].contains("ResolvedRefs=InvalidCertificateRef")
+    assert reasons[4].contains("ResolvedRefs=RefNotPermitted")
+    assert reasons[5].contains("ResolvedRefs=InvalidCertificateRef")
+    let good = listener_states(world, table, world.gateways[0], StatusFacts { certificates: ["web_photos"] }, [], 3, TIME)
+    assert good[3].conditions.any { k => k.kind == "ResolvedRefs" && k.status == "True" }
+}
+
+test "each Gateway keeps its own address while it exists" {
+    let one = cluster_of([CLASSES, gateways("nekyia", HTTP, "{}")])?
+    let first = cluster_world(one.lists, [])?
+    let pool: Vec<str> = ["127.0.1.1", "127.0.1.2"]
+    let given = give_addresses([], pool, first)
+    assert given.len() == 1 && given[0].1 == "127.0.1.1"
+    let two = first.clone()
+    let more = first.gateways[0].clone()
+    more.meta.id.name = "a"
+    two.gateways = [more, first.gateways[0].clone()]
+    let both = give_addresses(given, pool, two)
+    assert both.len() == 2 && both.any({ g => g.0.name == "home" && g.1 == "127.0.1.1" }) && both.any({ g => g.0.name == "a" && g.1 == "127.0.1.2" })
+    assert give_addresses(both, pool, first).len() == 1
+}
+
+test "a damaged saved copy of the cluster counts as none" {
+    provide { std.sys.MemFs } {
+        let folders = Folders { data: "/data", routes: "/r", certificates: "/c" }
+        let lists = cluster_of([CLASSES, SERVICES])?.lists
+        std.sys.Fs.make_dir_all("/data/saved")?
+        save_cluster(folders, lists)?
+        assert read_cluster(folders) == lists
+        let path = "/data/saved/cluster.json"
+        std.sys.write_text(path, std.sys.Fs.read_text(path)?.replace("photos", "photo5"))?
+        assert read_cluster(folders).is_empty()
+        std.sys.write_text(path, "{")?
+        assert read_cluster(folders).is_empty()
+    }
+}
+
+test "text in names and labels of the cluster never becomes a part of what Nekyia writes" {
+    let evil = routes("photos.home.example", "{}").replace("\"name\":\"photos\",\"namespace\":\"web\"", r#""name":"a/../../secrets","namespace":"web""#)
+    let c = cluster_of([CLASSES, gateways("nekyia", HTTP, "{}"), evil, SERVICES, SLICES])?
+    let (world, table) = cluster_table(c, home_boundary())?
+    assert world.damaged.len() == 1 && table.entries.is_empty()
+    assert !status_writes(c, world, table, StatusFacts {}, TIME).any { w => w.path.contains("..") }
+}
+
+test "routes of the cluster are served beside the files, also after a restart without the cluster" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Net.Live, Nameless, Log.Files("/data"), Hub.Live } {
+        let lists = cluster_of([CLASSES, gateways("nekyia", HTTP, "{}"), routes("photos.home.example", "{}"), SERVICES, SLICES])?.lists
+        provide { Keeper.Live(PLACE.folders) } {
+            prepare()?
+            std.sys.write_text("/data/gateway.yaml", "apiVersion: gateway.networking.k8s.io/v1\nkind: Gateway\nmetadata: {name: nekyia}\nspec: {gatewayClassName: nekyia, listeners: [{name: a, port: 80, protocol: HTTP, hostname: '*.home.example'}]}\n")?
+            std.sys.write_text("/routes/a.yaml", "apiVersion: gateway.networking.k8s.io/v1\nkind: HTTPRoute\nmetadata: {name: a}\nspec: {parentRefs: [{name: nekyia}], hostnames: [a.home.example]}\n")?
+            Keeper.refresh()
+            Keeper.use_cluster(lists)?
+            assert places().contains("http://photos.home.example>10.42.0.7:8080") && Keeper.known().table.entries.len() == 2
+            // Files change without the cluster, and the other way round.
+            std.sys.Fs.remove("/routes/a.yaml")?
+            Keeper.refresh()
+            assert Keeper.known().table.entries.len() == 1 && places().contains("10.42.0.7")
+        }
+        provide { Keeper.Live(PLACE.folders) } {
+            Keeper.start()
+            Keeper.set_cluster_fault("it does not answer")
+            assert places().contains("10.42.0.7:8080")
+            // The stop freezes the cluster too.
+            std.sys.write_text("/data/paused.json", "{}")?
+            Keeper.use_cluster([])?
+            assert places().contains("10.42.0.7:8080")
+            std.sys.Fs.remove("/data/paused.json")?
+            // Without the owner's name, nothing of the cluster is served.
+            std.sys.Fs.remove("/data/gateway.yaml")?
+            Keeper.refresh()
+            assert places() == ""
+        }
+    }
+}

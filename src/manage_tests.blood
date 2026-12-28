@@ -283,3 +283,23 @@ test "status shows the boundary and the changes left" {
         assert asked("nonsense", "").contains("UNKNOWN_COMMAND") && asked("status", "{\"x\":1}").contains("WRONG_USE")
     }
 }
+
+test "only the owner connects a cluster, and its token is never shown" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Net.Live, Nameless, Log.Files("/data"), Hub.Live, Keeper.Live(PLACE.folders), Certificates.Folder("/certificates"), Manage.Server(PLACE) } {
+        prepare()?
+        let access = std.json.encode(ClusterAccess { server: "https://127.0.0.1:6443", ca: "-----BEGIN CERTIFICATE-----", token: "token-of-the-cluster", address: "192.168.1.2" })
+        let refused = agent("connect", access)?
+        assert refused.code == "APPROVAL_NEEDED" && refused.next[0].action == "sudo nekyia connect"
+        assert read_access("/data").is_none()
+        // The token never goes to a server without encryption.
+        assert owner("connect", access.replace("https://", "http://"))?.code == "WRONG_USE"
+        let preview = asked("connect", access)
+        assert !preview.contains("token-of-the-cluster")
+        assert owner("connect", access)?.changed && read_access("/data").is_some()
+        assert owner("connect", access)?.effects.is_none()
+        Keeper.set_cluster_fault("Nothing answers at https://127.0.0.1:6443")
+        assert asked("status", "").contains("CLUSTER_UNREACHABLE")
+        for text in [asked("status", ""), asked("routes", ""), asked("doctor", ""), asked("report", "{\"with_names\":true}"), asked("undo", ""), std.sys.Fs.read_text("/data/changes.log")?] { assert !text.contains("token-of-the-cluster") }
+        assert agent("pause", "")?.changed && owner("connect", access.replace("6443", "6444"))?.code == "CHANGES_PAUSED"
+    }
+}

@@ -75,6 +75,10 @@ fn answer_call(place: Place, state: Shared<Mutex<ManageState>>, who: Caller, cal
             _ => wrong_call("The change limit must be a number from 1 to $MAX_CHANGES_AN_HOUR"),
         },
         "allow" | "disallow" => switch_name(place, state, who, call),
+        "connect" => match try read_args<ClusterAccess>(call) {
+            .Ok(access) if is_usable(access) => change(place, state, who, call.confirm, CONNECT) { => .Ok(plan_connect(data, access)) },
+            _ => wrong_call("connect takes server, ca, token and address, as sudo nekyia connect gives them"),
+        },
         "https" => switch_https(place, state, who, call, Certificates.certificates()),
         _ => failure("UNKNOWN_COMMAND", "This tool does not exist", Step { action: "status", needs: "read" }),
     }
@@ -184,8 +188,9 @@ const PAUSE: str = "pause"
 /// Lifting the emergency stop.
 const RESUME: str = "resume"
 const LIMIT: str = "limit"
+const CONNECT: str = "connect"
 
-fn is_owners(action: str) -> bool { action == RESUME || action == LIMIT || action == "allow" || action == "disallow" || action == "https" }
+fn is_owners(action: str) -> bool { action == RESUME || action == LIMIT || action == "allow" || action == "disallow" || action == "https" || action == CONNECT }
 
 /// The only way to change something. It holds one lock from working out the effects until the result
 /// is logged. `command` is what was asked, without `--confirm`.

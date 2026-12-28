@@ -41,6 +41,9 @@ struct StatusReport {
     ports: Vec<DoorReport>,
     boundary: Vec<AllowedReport>,
     certificates: Vec<CertificateReport>,
+    /// `connected`, `unreachable`, or left out when the owner connected none.
+    @std.Json(omit_empty)
+    cluster: str,
     @std.Json(omit_empty)
     paused: Option<PausedReport>,
     /// Left out when the log of changes cannot be read. Then no change is possible.
@@ -71,6 +74,7 @@ fn status_answer(place: Place, call: ToolCall, left: Option<u64>) -> str needs {
         ports: Hub.doors().map { d => DoorReport { port: d.port, protocol: if d.sealed { "encrypted" } else { "http" }, open: !shut.any({ s => s.door.port == d.port }), address: d.address.clone() } },
         boundary: k.boundary.map { a => AllowedReport { name: if a.host == "" { "*" } else { a.host.clone() }, port: a.port, traffic: match a.protocol { .Http => "http", .Https => "https, opened by Nekyia", .Tls => "encrypted, passed on unopened" } } },
         certificates: Certificates.certificates().map { c => CertificateReport { path: c.path.clone(), names: c.names.clone(), expires: std.time.format_rfc3339(std.time.Timestamp { ns: c.not_after * 1_000_000_000 }), days_left: (c.not_after - now) / 86400 } },
+        cluster: if read_access(data).is_none() { "" } else if k.cluster_fault == "" { "connected" } else { "unreachable" },
         paused: read_pause(data).map { move p => PausedReport { since: p.time.clone(), by: p.user.clone(), next: [ask_to_lift()] } },
         changes_left: left,
         change_limit: change_limit(data),
@@ -101,6 +105,8 @@ fn known_faults(place: Place, k: Known) -> Vec<FaultReport> needs { Hub, Certifi
         let cause = "${if f.at == "" { "" } else { "${f.at}: " }}${f.why}. ${if f.kept { "The last working version is still served" } else { "Nothing of it is served" }}"
         if made && is_repair_stopped(k, f.path) { found.push(fault_report("REPAIR_STOPPED", f.path, "Repaired $REPAIRS_AN_HOUR times in an hour, and damaged again: $cause", Step { action: "report", needs: "read" })) } else { found.push(fault_report("ROUTE_FILE_DAMAGED", f.path, cause, Step { action: if made { "doctor --repair" } else { "repair this file" }, needs: if made { "operate" } else { "owner" } })) }
     }
+    if k.cluster_fault != "" { found.push(fault_report("CLUSTER_UNREACHABLE", "cluster", "${k.cluster_fault}. Its saved routes are still served", Step { action: "check that the cluster runs, and if it was installed again, sudo nekyia connect", needs: "owner" })) }
+    for w in k.worlds { for d in w.damaged { found.push(fault_report("ROUTE_REFUSED", d.at, d.why, Step { action: "repair it in the cluster", needs: "operate" })) } }
     for s in Hub.shut() {
         let about = "port ${s.door.port}"
         if s.in_use { found.push(fault_report("PORT_IN_USE", about, "Another program uses this port${program_at(s.door.port)}", Step { action: "sudo ss -ltnp 'sport = :${s.door.port}' shows the program. Stop it, or give it another port", needs: "owner" })) } else { found.push(fault_report("CANNOT_LISTEN", about, "The system does not let Nekyia listen on this port", Step { action: "check that Nekyia runs as its system service", needs: "owner" })) }
