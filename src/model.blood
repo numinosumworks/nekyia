@@ -18,6 +18,7 @@ pub struct Label { key: str, value: str }
 @derive(std.Eq)
 pub struct Ref { group: str, kind: str, space: str, name: str }
 
+@derive(std.Eq)
 pub struct Listener {
     name: str,
     /// Empty for every name.
@@ -34,8 +35,10 @@ pub struct Listener {
 }
 
 /// What every object in the cluster has.
+@derive(std.Eq)
 pub struct Meta { id: Id, created: str = "", generation: u64 = 0, labels: Vec<Label> = [] }
 
+@derive(std.Eq)
 pub struct Gateway { meta: Meta, class: str, addresses: Vec<str> = [], listeners: Vec<Listener> }
 
 /// Where a route wants to be attached.

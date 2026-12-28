@@ -11,7 +11,7 @@ pub enum Way {
 }
 
 /// Why something did not reach a service. The visitor sees only `status`.
-@derive(std.Json)
+@derive(std.Json, std.JsonSchema)
 pub struct Fault {
     status: u64,
     code: str,
@@ -21,7 +21,7 @@ pub struct Fault {
 }
 
 /// A fault with the request it is about.
-@derive(std.Json)
+@derive(std.Json, std.JsonSchema)
 pub struct FaultRecord { number: str, time: str, host: str, method: str, path: str, fault: Fault }
 
 /// Everything the traffic needs from the rest of Nekyia.

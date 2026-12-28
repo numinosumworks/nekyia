@@ -1,0 +1,332 @@
+namespace nekyia
+
+/// The namespace of routes that Nekyia made.
+const MADE: str = "nekyia"
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ExposeArgs { name: str, to: str, path: str = "/", passthrough: bool = false }
+
+/// `photos.home.example` becomes `photos-home-example`, which is a valid name for an object.
+fn slug(host: str) -> str {
+    let text = if host.starts_with("*.") { "any-${host[2..]}" } else { host.clone() }
+    let plain = text.replace(".", "-")
+    // Two names must never become the same one.
+    if host.contains("-") || host.starts_with("*") || plain.len() > 40 { "${plain[..std.num.min(plain.len(), 40)]}-${sha256_hex(host)[..6]}" } else { plain }
+}
+
+fn expose_command(args: ExposeArgs) -> str {
+    "expose ${shell_word(args.name)} --to ${shell_word(args.to)}${if args.path == "/" { "" } else { " --path ${shell_word(args.path)}" }}${if args.passthrough { " --passthrough" } else { "" }}"
+}
+
+/// Writes text so that a shell takes it as one word.
+fn shell_word(text: str) -> str {
+    for b in std.bytes.of_str(text) {
+        let is_plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || "/._-:".contains(std.text.from_utf8_lossy([b]))
+        if !is_plain { return "'${text.replace("'", "'\\''")}'" }
+    }
+    text.clone()
+}
+
+/// Reads `192.168.1.5:80`, `[fd00::5]:80` or `nas.lan:80`.
+fn read_target(text: str) -> Target fails { std.Malformed } {
+    if (try std.sys.SocketAddr.parse(text)) is .Ok(at) {
+        if at.port() == 0 { fail std.Malformed { at: 0 } }
+        return Target { host: at.ip().text(), port: at.port() }
+    }
+    let colon = text.find(":") catch { NotFound { .. } => fail std.Malformed { at: 0 } }
+    let host: str = text[..colon].clone()
+    let port = std.num.parse_u64(text[colon + 1..]) catch { std.Malformed { .. } | std.Overflow { .. } => fail std.Malformed { at: colon } }
+    // Something such as 1.2.3 is a broken address and no name.
+    let is_name = is_host_name(host) && !host.starts_with("*") && !(host.byte(host.len() - 1) >= '0' && host.byte(host.len() - 1) <= '9')
+    if !is_name || port == 0 || port > 65535 { fail std.Malformed { at: 0 } }
+    Target { host, port: port.to_u16() }
+}
+
+/// The file with everything that one exposed service needs.
+fn exposed_text(gateway: Id, id: str, args: ExposeArgs, t: Target) -> str {
+    let kind: str = if args.passthrough { "TLSRoute" } else { "HTTPRoute" }
+    let match_line: str = if args.passthrough { "" } else { "    matches: [{path: {type: PathPrefix, value: ${std.json.encode(args.path)}}}]\n" }
+    let ip: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(t.host)
+    let service = if ip.is_some() { "spec: {ports: [{port: ${t.port}}]}\n" } else { "spec: {type: ExternalName, externalName: \"${t.host}\", ports: [{port: ${t.port}}]}\n" }
+    let out = "# Made by nekyia expose. Nekyia writes this file itself, so change it only with its commands.\napiVersion: $GATEWAY_GROUP/v1\nkind: $kind\nmetadata: {name: \"$id\", namespace: $MADE}\nspec:\n  parentRefs: [{name: \"${gateway.name}\", namespace: \"${gateway.space}\"}]\n  hostnames: [\"${args.name}\"]\n  rules:\n  - backendRefs: [{name: \"$id\", port: ${t.port}}]\n$match_line---\napiVersion: v1\nkind: Service\nmetadata: {name: \"$id\", namespace: $MADE}\n$service"
+    if ip is .Some(address) {
+        out.push("---\napiVersion: discovery.k8s.io/v1\nkind: EndpointSlice\nmetadata: {name: \"$id\", namespace: $MADE, labels: {kubernetes.io/service-name: \"$id\"}}\naddressType: ${if address is .V4(_) { "IPv4" } else { "IPv6" }}\nports: [{port: ${t.port}}]\nendpoints: [{addresses: [\"${t.host}\"]}]\n")
+    }
+    out
+}
+
+/// The files that are in use, with some of them changed.
+fn with_writes(k: Known, writes: Vec<FileWrite>) -> Vec<UsedFile> {
+    let files = k.files.filter { f => !writes.any({ w => w.path == f.path }) }
+    for w in writes { if w.text is .Some(text) { files.push(UsedFile { path: w.path.clone(), text: text.clone() }) } }
+    files
+}
+
+/// The table as it would be with these files.
+fn try_table(k: Known, files: Vec<UsedFile>) -> Table {
+    let worlds = k.worlds.clone()
+    let world = load_used(files).world
+    world.gateways = worlds[0].gateways.clone()
+    worlds[0] = world
+    build_table(k.boundary, worlds)
+}
+
+const SHOWN_LINES: u64 = 40
+
+/// What is different for visitors, in words. This compares what is really served.
+fn served_lines(before: Table, after: Table) -> Vec<str> {
+    let old = served_places(before)
+    let new = served_places(after)
+    let lines: Vec<str> = []
+    for (place, to) in new {
+        let was = old.find_index({ o => o.0 == place })
+        if was is .Some(i) {
+            if old[i].1 != to { lines.push("$place goes to $to. Before, it went to ${old[i].1}") }
+        } else { lines.push("$place goes to $to") }
+    }
+    for (place, to) in old { if !new.any({ n => n.0 == place }) { lines.push("$place is no longer served. Before, it went to $to") } }
+    if lines.len() > SHOWN_LINES {
+        let more = lines.len() - SHOWN_LINES
+        lines = lines.slice(0, SHOWN_LINES)
+        lines.push("And $more more")
+    }
+    lines
+}
+
+/// Each place that visitors can reach, with where it leads. For the same place, the first one counts.
+fn served_places(t: Table) -> Vec<(str, str)> {
+    let found: Vec<(str, str)> = []
+    for e in t.entries {
+        let place = entry_place(e)
+        if !found.any({ f => f.0 == place }) { found.push((place, served_to(t.served[e.served]))) }
+    }
+    found
+}
+
+/// Such as `http://photos.home.example/x`.
+fn entry_place(e: Entry) -> str {
+    let (scheme, usual): (str, u16) = match e.protocol { .Http => ("http", 80), .Https => ("https", 443), .Tls => ("encrypted", 443) }
+    let extra: Vec<str> = []
+    if e.fit.method != "" { extra.push(e.fit.method.clone()) }
+    for h in e.fit.headers { extra.push("${h.name}=${quoted(h.value)}") }
+    for q in e.fit.query { extra.push("?${q.name}=${quoted(q.value)}") }
+    let marks = if extra.is_empty() { "" } else { " (${std.text.join(extra, ", ")})" }
+    "$scheme://${if e.host == "" { "*" } else { e.host.clone() }}${if e.port == usual { "" } else { ":${e.port}" }}${if e.protocol == .Tls || e.fit.path == "/" { "" } else { e.fit.path.clone() }}${if e.fit.exact { " (only this path)" } else { "" }}$marks${if e.address == "" { "" } else { " at ${e.address}" }}"
+}
+
+fn served_to(s: Served) -> str {
+    if s.redirect.is_some() { return "another address (redirect)" }
+    let parts: Vec<str> = []
+    for c in s.choices {
+        let targets: Vec<str> = c.targets.map { t => target_text(t) }
+        parts.push(if c.fault != "" { "${c.name} (${c.fault})" } else if targets.is_empty() { "${c.name} (no address)" } else { std.text.join(targets, " or ") })
+    }
+    if parts.is_empty() { "nothing" } else { std.text.join(parts, " or ") }
+}
+
+fn target_text(t: Target) -> str { if t.host.contains(":") { "[${t.host}]:${t.port}" } else { "${t.host}:${t.port}" } }
+
+/// Text from outside in quotes, so that it cannot control the terminal.
+fn quoted(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str_with(mut out, text, std.json.PutStrOptions { escape_del: true, escape_non_ascii: true })
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn outside_boundary(name: str) -> Refused {
+    Refused { code: "OUTSIDE_BOUNDARY", cause: "The owner has not allowed $name", next: [Step { action: "sudo nekyia allow ${shell_word(name)}", needs: "owner" }] }
+}
+
+fn wrong_expose(why: str) -> Refused { Refused { code: "WRONG_USE", cause: why.clone(), next: [Step { action: "expose NAME --to ADDRESS:PORT", needs: "operate" }] } }
+
+fn plan_expose(place: Place, args: ExposeArgs) -> Plan needs { Keeper, Hub, std.sys.Net } fails { Refused } {
+    if !is_host_name(args.name) { fail wrong_expose("name must be a host name in lower case, such as photos.home.example") }
+    if args.path != "/" && (args.passthrough || !args.path.starts_with("/") || !is_plain(args.path) || plain_path(args.path) != .Some(args.path.clone())) { fail wrong_expose("path must start with / and be plain, such as /photos, and is not possible with passthrough") }
+    let target = read_target(args.to) catch { std.Malformed { .. } => fail wrong_expose("to must be an address or a name with a port, such as 192.168.1.5:8080 or nas.lan:80") }
+    check_target(target)?
+    let known = Keeper.known()
+    let id = "${slug(args.name)}${if args.path == "/" && !args.passthrough { "" } else { "-${sha256_hex("${args.passthrough} ${args.path}")[..6]}" }}"
+    let write = FileWrite { path: "${place.folders.data}/routes/$id.yaml", text: .Some(exposed_text(known.gateway_id(), id, args, target)) }
+    let old = known.files.find_index({ f => f.path == write.path })
+    let effects = Effects { action: "expose", target: "$MADE/$id", lines: [] }
+    if old is .Some(i) {
+        if write.text == .Some(known.files[i].text.clone()) { return Plan { effects, writes: [], warnings: ["This is already so"] } }
+        fail conflict("$MADE/$id")
+    }
+    for e in known.table.entries {
+        if e.host == args.name && (e.protocol == .Tls) == args.passthrough && (args.passthrough || !e.fit.exact && e.fit.path == args.path && e.fit.method == "" && e.fit.headers.is_empty() && e.fit.query.is_empty()) { fail conflict("${e.id.space}/${e.id.name}") }
+    }
+    let writes: Vec<FileWrite> = [write]
+    let after = try_table(known, with_writes(known, writes))
+    // A name that is only partly allowed is refused too, so that the owner decides about all of it.
+    if !after.entries.any({ e => e.id.space == MADE && e.id.name == id && e.host == args.name }) { fail outside_boundary(args.name) }
+    effects.lines = served_lines(known.table, after)
+    // A wider route can have taken these requests until now.
+    for e in after.entries {
+        if e.id.space != MADE || e.id.name != id || e.host.starts_with("*") { continue }
+        let before = find_entry(known.table, Ask { address: e.address.clone(), port: e.port, protocol: e.protocol, host: e.host.clone(), path: args.path.clone() })
+        if before is .Some(b) { effects.lines.push("Until now, ${entry_place(e)} went to ${served_to(known.table.served[known.table.entries[b].served])}, because of the route ${known.table.entries[b].id.space}/${known.table.entries[b].id.name}") }
+    }
+    let plan = Plan { effects, writes }
+    let at: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse_ip(target.host, target.port)
+    if at is .Some(address) { if !answers_at(address) { plan.warnings.push("Nothing takes connections at ${target_text(target)} now") } }
+    plan
+}
+
+fn conflict(route: str) -> Refused { Refused { code: "ROUTE_CONFLICT", cause: "The route $route already uses this name and path", next: [Step { action: "routes", needs: "read" }, Step { action: "remove $route", needs: "operate" }] } }
+
+/// Refuses addresses that lead back to Nekyia or that are no service.
+fn check_target(t: Target) needs { Hub } fails { Refused } {
+    let is_self = t.host == "localhost"
+    if (try std.sys.IpAddr.parse(t.host)) is .Ok(ip) {
+        let bad = match ip {
+            .V4(v4) => {
+                let o = v4.octets()
+                is_self = o[0] == 127
+                o[0] == 0 || o[0] >= 224 || o[0] == 169 && o[1] == 254
+            }
+            .V6(v6) => {
+                let o = v6.octets()
+                is_self = ip.text() == "::1"
+                o[0] == 0 && !is_self || o[0] >= 254
+            }
+        }
+        if bad { fail Refused { code: "TARGET_NOT_POSSIBLE", cause: "${t.host} is not the address of one service", next: [Step { action: "use the address of the service", needs: "operate" }] } }
+    }
+    if is_self && Hub.doors().any({ d => d.port == t.port }) { fail Refused { code: "TARGET_NOT_POSSIBLE", cause: "Nekyia itself listens on port ${t.port}, so requests would go round for ever", next: [Step { action: "use the port of the service", needs: "operate" }] } }
+}
+
+fn is_made(place: Place, path: str) -> bool { path.starts_with("${place.folders.data}/routes/") }
+
+/// The object names of the routes in a file.
+fn routes_in(file: UsedFile) -> Vec<Route> { load_used([file.clone()]).world.routes.clone() }
+
+fn plan_remove(place: Place, wanted: str) -> Plan needs { Keeper } fails { Refused } {
+    let known = Keeper.known()
+    let found: Vec<(str, str)> = []
+    for f in known.files {
+        if !is_made(place, f.path) { continue }
+        for r in routes_in(f) {
+            let id = "${r.meta.id.space}/${r.meta.id.name}"
+            if id == wanted || r.hosts.contains(wanted) { found.push((id, f.path.clone())) }
+        }
+    }
+    if found.len() > 1 { fail Refused { code: "ROUTE_NOT_CLEAR", cause: "More than one route has this name: ${std.text.join(found.map({ f => f.0.clone() }), ", ")}", next: found.map({ f => Step { action: "remove ${f.0}", needs: "operate" } }) } }
+    if found.is_empty() {
+        for v in known.table.verdicts {
+            if "${v.route.space}/${v.route.name}" == wanted || v.hosts.contains(wanted) {
+                fail Refused { code: "ROUTE_NOT_OWN", cause: "Nekyia did not make the route ${v.route.space}/${v.route.name}, so it cannot remove it", next: [Step { action: if v.source == .Cluster { "remove it in the cluster" } else { "remove it from the files in ${place.folders.routes}" }, needs: "owner" }] }
+            }
+        }
+        fail Refused { code: "ROUTE_NOT_FOUND", cause: "No route has the name ${quoted(shorten(wanted, 100))}", next: [Step { action: "routes", needs: "read" }] }
+    }
+    let writes: Vec<FileWrite> = [FileWrite { path: found[0].1.clone(), text: .None }]
+    let lines: Vec<str> = ["Removes the route ${found[0].0}"]
+    lines.append_move(served_lines(known.table, try_table(known, with_writes(known, writes))))
+    Plan { effects: Effects { action: "remove", target: found[0].0.clone(), lines }, writes }
+}
+
+/// How many changes can be undone.
+const KEPT_CHANGES: u64 = 50
+
+/// The routes that Nekyia had made before a change.
+@derive(std.Json)
+struct HistoryEntry { v: u64, number: u64, time: str, user: str, action: str, target: str, files: Vec<UsedFile> }
+
+/// Saves the routes from before a change and returns its number.
+fn save_history(data: str, files: Vec<UsedFile>, user: str, effects: Effects, now: std.time.Timestamp) -> u64 needs { std.sys.Fs } fails { Refused } {
+    try {
+        let numbers = history_numbers(data)?
+        let number = if numbers.is_empty() { 1 } else { numbers[numbers.len() - 1] + 1 }
+        let made = files.filter { f => f.path.starts_with("$data/routes/") }
+        let entry = HistoryEntry { v: 1, number, time: std.time.format_rfc3339(now), user: user.clone(), action: effects.action.clone(), target: effects.target.clone(), files: made }
+        std.sys.Fs.write_durable("$data/history/$number.json", std.bytes.of_str(std.json.encode(entry)), .Stable)?
+        for old in numbers { if old + KEPT_CHANGES <= number { std.sys.Fs.remove("$data/history/$old.json")? } }
+        number
+    } catch { std.sys.IoError { .. } => fail not_safe() }
+}
+
+fn history_numbers(data: str) -> Vec<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let numbers: Vec<u64> = []
+    for e in std.sys.Fs.list("$data/history")? {
+        if e.name.ends_with(".json") { if number_in(e.name[..e.name.len() - 5]) is .Some(n) { numbers.push(n) } }
+    }
+    numbers.sort()
+    numbers
+}
+
+fn read_history(data: str, number: u64) -> Option<HistoryEntry> needs { std.sys.Fs } {
+    try { .Some(std.json.decode<HistoryEntry>(std.sys.Fs.read_text("$data/history/$number.json")?)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => .None }
+}
+
+@derive(std.Json, std.JsonSchema)
+struct UndoEntry { number: u64, time: str, user: str, action: str, target: str }
+
+/// The answer to `undo` without a number, the newest change first.
+@derive(std.Json, std.JsonSchema)
+struct UndoList { v: u64, ok: bool, changes: Vec<UndoEntry> }
+
+fn undo_list(place: Place) -> str needs { std.sys.Fs } {
+    let data = place.folders.data.clone()
+    let changes: Vec<UndoEntry> = []
+    let numbers = history_numbers(data) catch { std.sys.IoError { .. } => return refused(not_safe()) }
+    while (try numbers.pop()) is .Ok(n) {
+        if read_history(data, n) is .Some(h) { changes.push(UndoEntry { number: n, time: h.time.clone(), user: h.user.clone(), action: h.action.clone(), target: h.target.clone() }) }
+    }
+    std.json.encode(UndoList { v: 1, ok: true, changes })
+}
+
+fn plan_undo(place: Place, number: u64) -> Plan needs { Keeper, std.sys.Fs } fails { Refused } {
+    let .Some(entry) = read_history(place.folders.data, number) else { fail Refused { code: "CHANGE_NOT_FOUND", cause: "There is no change with the number $number to undo", next: [Step { action: "undo", needs: "read" }] } }
+    let known = Keeper.known()
+    let writes: Vec<FileWrite> = []
+    let lines: Vec<str> = []
+    for f in known.files { if is_made(place, f.path) && !entry.files.any({ e => e.path == f.path }) { writes.push(FileWrite { path: f.path.clone(), text: .None }) } }
+    for f in entry.files {
+        // Only files that Nekyia makes itself, also if somebody changed the history.
+        if !is_made(place, f.path) || f.path.contains("..") || known.files.any({ k => k == f }) { continue }
+        let one: Vec<FileWrite> = [FileWrite { path: f.path.clone(), text: .Some(f.text.clone()) }]
+        let table = try_table(known, with_writes(known, one))
+        for r in routes_in(f) {
+            let name = "${r.meta.id.space}/${r.meta.id.name}"
+            if !table.verdicts.any({ v => v.route == r.meta.id && v.tls == r.tls && v.accepted == "Accepted" }) {
+                lines.push("$name stays out, because ${std.text.join(r.hosts, ", ")} is outside the boundary now")
+                continue
+            }
+            let other = known.table.entries.find_index({ e => (e.protocol == .Tls) == r.tls && r.hosts.contains(e.host) && r.rules.any({ rule => rule.matches.any { m => m.path == e.fit.path && m.exact == e.fit.exact } }) && e.id.space != MADE })
+            if other is .Some(i) {
+                lines.push("$name stays out, because the route ${known.table.entries[i].id.space}/${known.table.entries[i].id.name} uses its name and path now")
+                continue
+            }
+            writes.append_cloned(one)
+        }
+    }
+    if !writes.is_empty() {
+        lines.append_move(served_lines(known.table, try_table(known, with_writes(known, writes))))
+        // Also when no visitor sees a difference, something changes.
+        if lines.is_empty() { lines.push("The routes made by Nekyia are again those from before change $number") }
+    } else { return Plan { effects: Effects { action: "undo", target: "$number", lines: [] }, writes: [], warnings: lines } }
+    Plan { effects: Effects { action: "undo", target: "$number", lines }, writes }
+}
+
+/// Repairs what `doctor` can repair without losing anything: damaged files that only Nekyia writes.
+fn plan_repair(place: Place) -> Plan needs { Keeper } {
+    let known = Keeper.known()
+    let writes: Vec<FileWrite> = []
+    let lines: Vec<str> = []
+    let warnings: Vec<str> = []
+    for f in known.faults {
+        let good = known.files.find_index({ u => u.path == f.path })
+        if is_made(place, f.path) && good is .Some(i) {
+            writes.push(FileWrite { path: f.path.clone(), text: .Some(known.files[i].text.clone()) })
+            lines.push("Writes ${f.path} again from its last working version")
+        } else { warnings.push("${f.path} was not made by Nekyia or has no working version, so its owner must repair it") }
+    }
+    Plan { effects: Effects { action: "doctor --repair", target: "routes", lines }, writes, warnings }
+}
+
+fn number_in(text: str) -> Option<u64> {
+    let read: Option<u64> = try std.num.parse_u64(text)
+    read
+}

@@ -1,0 +1,381 @@
+namespace nekyia
+
+/// One fault, with what to do. Fields that do not apply are left out.
+@derive(std.Json, std.JsonSchema, std.Eq)
+struct FaultReport { code: str, about: str, cause: str, next: Vec<Step> }
+
+@derive(std.Json, std.JsonSchema)
+struct DoorReport {
+    port: u16,
+    protocol: str,
+    open: bool,
+    @std.Json(omit_empty)
+    address: str,
+}
+
+@derive(std.Json, std.JsonSchema)
+struct AllowedReport { name: str, port: u16, traffic: str }
+
+@derive(std.Json, std.JsonSchema)
+struct CertificateReport { path: str, names: Vec<str>, expires: str, days_left: i64 }
+
+/// The emergency stop. Without `since` and `by`, its file cannot be read.
+@derive(std.Json, std.JsonSchema)
+struct PausedReport {
+    @std.Json(omit_empty)
+    since: str,
+    @std.Json(omit_empty)
+    by: str,
+    next: Vec<Step>,
+}
+
+/// The answer to `status`.
+@derive(std.Json, std.JsonSchema)
+struct StatusReport {
+    v: u64,
+    ok: bool,
+    version: str,
+    running_seconds: u64,
+    routes_served: u64,
+    routes_not_served: u64,
+    ports: Vec<DoorReport>,
+    boundary: Vec<AllowedReport>,
+    certificates: Vec<CertificateReport>,
+    @std.Json(omit_empty)
+    paused: Option<PausedReport>,
+    /// Left out when the log of changes cannot be read. Then no change is possible.
+    @std.Json(omit_empty)
+    changes_left: Option<u64>,
+    change_limit: u64,
+    faults: Vec<FaultReport>,
+    more_faults: u64,
+}
+
+const SHOWN_FAULTS: u64 = 50
+
+fn status_answer(place: Place, call: ToolCall, left: Option<u64>) -> str needs { Keeper, Hub, Certificates, Log, std.sys.Fs, std.sys.Clock } {
+    if !takes_nothing(call) { return wrong_call("status takes no arguments") }
+    let data = place.folders.data.clone()
+    let k = Keeper.known()
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let shut = Hub.shut()
+    let faults = known_faults(place, k)
+    let served = served_ids(k.table)
+    std.json.encode(StatusReport {
+        v: 1,
+        ok: true,
+        version: VERSION,
+        running_seconds: (std.sys.Clock.now() - place.started) / 1_000_000_000,
+        routes_served: served.len(),
+        routes_not_served: not_served(k.table).len(),
+        ports: Hub.doors().map { d => DoorReport { port: d.port, protocol: if d.sealed { "encrypted" } else { "http" }, open: !shut.any({ s => s.door.port == d.port }), address: d.address.clone() } },
+        boundary: k.boundary.map { a => AllowedReport { name: if a.host == "" { "*" } else { a.host.clone() }, port: a.port, traffic: match a.protocol { .Http => "http", .Https => "https, opened by Nekyia", .Tls => "encrypted, passed on unopened" } } },
+        certificates: Certificates.certificates().map { c => CertificateReport { path: c.path.clone(), names: c.names.clone(), expires: std.time.format_rfc3339(std.time.Timestamp { ns: c.not_after * 1_000_000_000 }), days_left: (c.not_after - now) / 86400 } },
+        paused: read_pause(data).map { move p => PausedReport { since: p.time.clone(), by: p.user.clone(), next: [ask_to_lift()] } },
+        changes_left: left,
+        change_limit: change_limit(data),
+        faults: faults.slice(0, std.num.min(faults.len(), SHOWN_FAULTS)),
+        more_faults: if faults.len() > SHOWN_FAULTS { faults.len() - SHOWN_FAULTS } else { 0 },
+    })
+}
+
+fn served_ids(t: Table) -> Vec<Id> {
+    let found: Vec<Id> = []
+    for v in t.verdicts { if v.accepted == "Accepted" && !found.contains(v.route) { found.push(v.route.clone()) } }
+    found
+}
+
+/// The verdicts of routes that nobody can reach.
+fn not_served(t: Table) -> Vec<Verdict> { t.verdicts.filter { v => v.accepted != "Accepted" } }
+
+fn fault_report(code: str, about: str, cause: str, move next: Step) -> FaultReport {
+    FaultReport { code: code.clone(), about: about.clone(), cause: cause.clone(), next: [next] }
+}
+
+/// The faults that Nekyia knows without looking for them.
+fn known_faults(place: Place, k: Known) -> Vec<FaultReport> needs { Hub, Certificates, Log, std.sys.Fs, std.sys.Clock } {
+    let found: Vec<FaultReport> = []
+    if k.boundary_fault != "" { found.push(fault_report("BOUNDARY_DAMAGED", "${place.folders.data}/gateway.yaml", k.boundary_fault, Step { action: "repair this file, or remove it and use sudo nekyia allow NAME", needs: "owner" })) }
+    for f in k.faults {
+        let made = is_made(place, f.path)
+        let cause = "${if f.at == "" { "" } else { "${f.at}: " }}${f.why}. ${if f.kept { "The last working version is still served" } else { "Nothing of it is served" }}"
+        if made && is_repair_stopped(k, f.path) { found.push(fault_report("REPAIR_STOPPED", f.path, "Repaired $REPAIRS_AN_HOUR times in an hour, and damaged again: $cause", Step { action: "report", needs: "read" })) } else { found.push(fault_report("ROUTE_FILE_DAMAGED", f.path, cause, Step { action: if made { "doctor --repair" } else { "repair this file" }, needs: if made { "operate" } else { "owner" } })) }
+    }
+    for s in Hub.shut() {
+        let about = "port ${s.door.port}"
+        if s.in_use { found.push(fault_report("PORT_IN_USE", about, "Another program uses this port${program_at(s.door.port)}", Step { action: "sudo ss -ltnp 'sport = :${s.door.port}' shows the program. Stop it, or give it another port", needs: "owner" })) } else { found.push(fault_report("CANNOT_LISTEN", about, "The system does not let Nekyia listen on this port", Step { action: "check that Nekyia runs as its system service", needs: "owner" })) }
+    }
+    for v in not_served(k.table) {
+        let about = "${v.route.space}/${v.route.name}"
+        if v.accepted == "OutsideBoundary" {
+            let name = if v.outside.is_empty() { "NAME" } else { v.outside[0].split(":")[0].clone() }
+            found.push(fault_report("OUTSIDE_BOUNDARY", about, "The owner has not allowed ${std.text.join(v.outside, ", ")}", Step { action: "sudo nekyia allow ${shell_word(name)}", needs: "owner" }))
+        } else { found.push(fault_report("ROUTE_REFUSED", about, refusal_text(v), Step { action: "repair the route", needs: if v.source == .Cluster { "operate" } else { "owner" } })) }
+    }
+    let silent = Hub.silent()
+    for s in k.table.served {
+        for c in s.choices {
+            let about = "${s.route.space}/${s.route.name}"
+            if c.fault != "" || c.targets.is_empty() { found.push(fault_report("SERVICE_UNREACHABLE", about, "The service ${c.name} cannot be used: ${if c.fault == "" { "it has no address that is ready" } else { c.fault.clone() }}", Step { action: "check the service and its name and port in the route", needs: "operate" })) }
+            for t in c.targets { if silent.contains(target_text(t)) { found.push(fault_report("SERVICE_UNREACHABLE", about, "Nothing takes connections at ${target_text(t)}", Step { action: "start the service, or check its address and port", needs: "operate" })) } }
+        }
+    }
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let certificates = Certificates.certificates()
+    for f in Certificates.certificate_faults() { found.push(fault_report("CERTIFICATE_INVALID", f.path, "A new certificate is not used: ${f.why}. ${if f.kept { "The one before it is still used" } else { "Its names have no HTTPS" }}", Step { action: "put a good certificate and its key in the folder", needs: "owner" })) }
+    for c in certificates {
+        if c.not_after < now { found.push(fault_report("CERTIFICATE_INVALID", c.path, "It has expired", Step { action: "put a new certificate and its key in the folder", needs: "owner" })) } else if c.not_after - now < 14 * 86400 { found.push(fault_report("CERTIFICATE_EXPIRES_SOON", c.path, "It expires in ${(c.not_after - now) / 86400} days", Step { action: "check the program that renews it, such as Sigillum", needs: "owner" })) }
+    }
+    for a in k.boundary {
+        if a.protocol != .Https { continue }
+        if on_the_internet() { found.push(fault_report("HTTPS_NOT_SAFE", a.host, "This server has a public address, so Nekyia opens no HTTPS", Step { action: "sudo nekyia https off", needs: "owner" })) } else if !certificates.any({ c => c.names.any { n => common_names(n, a.host).is_some() } }) { found.push(fault_report("CERTIFICATE_INVALID", a.host, "HTTPS is on, and no certificate fits this name", Step { action: "put a certificate and its key into ${place.folders.certificates}", needs: "owner" })) }
+    }
+    if Log.stopped() is .Some(file) { found.push(fault_report("STORE_FAILED", file, "This log cannot be written", Step { action: "check the free space and who owns the file", needs: "owner" })) }
+    if read_change_limit(place.folders.data).is_none() { found.push(fault_report("CHANGE_LIMIT_DAMAGED", CHANGE_LIMIT_FILE, "It cannot be read, so the limit is $CHANGES_AN_HOUR", Step { action: "sudo nekyia limit NUMBER", needs: "owner" })) }
+    let once: Vec<FaultReport> = []
+    for f in found { if !once.contains(f) { once.push(f.clone()) } }
+    once
+}
+
+fn refusal_text(v: Verdict) -> str {
+    match v.accepted {
+        "NoMatchingParent" => "Its parentRefs name no Gateway or listener of Nekyia. The Gateway is ${v.gateway.space}/${v.gateway.name} in the route",
+        "NotAllowedByListeners" => "The listener does not take routes of this kind or from this namespace",
+        "NoMatchingListenerHostname" => "No listener has one of its names",
+        "UnsupportedValue" => "It asks for something that Nekyia cannot do",
+        _ => v.accepted.clone(),
+    }
+}
+
+/// The user whose program listens on this port, from the list of the system.
+fn program_at(port: u16) -> str needs { std.sys.Fs } {
+    let hex = std.bytes.Bytes.new()
+    hex.push_hex(port.to_u64(), 4, .Upper)
+    let end = ":${std.text.from_utf8_lossy(hex)}"
+    for file in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        for line in (std.sys.Fs.read_text(file) ?? "").lines() {
+            let parts = line.split(" ").filter { p => p != "" }
+            // The state 0A means that it listens.
+            if parts.len() > 7 && parts[1].ends_with(end) && parts[3] == "0A" { return ". It belongs to the user ${Caller.of((std.num.parse_u64(parts[7]) ?? 0).to_u32()).user}" }
+        }
+    }
+    ""
+}
+
+/// The answer to `doctor`.
+@derive(std.Json, std.JsonSchema)
+struct HealthReport { v: u64, ok: bool, healthy: bool, checked_services: u64, checked_names: u64, faults: Vec<FaultReport>, more_faults: u64 }
+
+/// How long `doctor` looks for faults at most.
+const DOCTOR_NS: u64 = 20_000_000_000
+
+fn doctor_answer(place: Place) -> str needs { Keeper, Hub, Gate, Certificates, Log, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    let end = std.sys.Clock.now() + DOCTOR_NS
+    Keeper.refresh()
+    let k = Keeper.known()
+    let tried: Vec<str> = []
+    for s in k.table.served { for c in s.choices { for t in c.targets {
+        let at = std.sys.SocketAddr.parse_ip(t.host, t.port) catch { std.Malformed { .. } => continue }
+        if tried.contains(at.text()) || std.sys.Clock.now() > end { continue }
+        tried.push(at.text())
+        Gate.heard(at, answers_at(at))
+    } } }
+    let faults = known_faults(place, k)
+    let own = own_addresses()
+    let here = own.get_cloned(0) ?? "the address of this server"
+    let names: Vec<str> = []
+    for e in k.table.entries {
+        if e.host == "" || e.host.starts_with("*") || names.contains(e.host) || std.sys.Clock.now() > end { continue }
+        names.push(e.host.clone())
+        let found: Option<Vec<str>> = try std.sys.Dns.resolve(e.host)
+        if found is .Some(addresses) && !addresses.is_empty() {
+            if own.is_empty() || addresses.any({ a => own.contains(a) }) { continue }
+            faults.push(FaultReport { code: "DNS_ELSEWHERE", about: e.host.clone(), cause: "This name points to ${std.text.join(addresses, ", ")}, and this server has ${std.text.join(own, ", ")}", next: [Step { action: "change the record of ${e.host} in the router or DNS server, unless something between them passes requests on", needs: "owner" }] })
+        } else { faults.push(FaultReport { code: "DNS_MISSING", about: e.host.clone(), cause: "This name has no address on this network", next: [Step { action: "add a record for ${e.host} with $here in the router or DNS server", needs: "owner" }] }) }
+    }
+    std.json.encode(HealthReport { v: 1, ok: true, healthy: faults.is_empty(), checked_services: tried.len(), checked_names: names.len(), faults: faults.slice(0, std.num.min(faults.len(), SHOWN_FAULTS)), more_faults: if faults.len() > SHOWN_FAULTS { faults.len() - SHOWN_FAULTS } else { 0 } })
+}
+
+/// The IPv4 addresses of this server on its networks. Empty when the system does not say.
+fn own_addresses() -> Vec<str> needs { std.sys.Fs } { local_addresses(std.sys.Fs.read_text("/proc/net/fib_trie") ?? "").filter { a => !a.starts_with("127.") } }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct RoutesArgs { find: str = "", limit: u64 = 50 }
+
+@derive(std.Json, std.JsonSchema)
+struct RouteReport {
+    route: str,
+    /// `nekyia`, `file` or `cluster`.
+    from: str,
+    served: bool,
+    /// Each place that visitors can reach, and where it leads.
+    places: Vec<str>,
+    more_places: u64,
+    @std.Json(omit_empty)
+    why_not: str,
+}
+
+/// The answer to `routes`.
+@derive(std.Json, std.JsonSchema)
+struct RouteList { v: u64, ok: bool, routes: Vec<RouteReport>, more: u64 }
+
+const SHOWN_PLACES: u64 = 10
+
+fn routes_answer(place: Place, call: ToolCall) -> str needs { Keeper } {
+    let args = read_args<RoutesArgs>(call) catch { std.json.Bad { .. } => return wrong_call("routes takes find, a text, and limit, a number from 1 to 500") }
+    if args.limit == 0 || args.limit > 500 { return wrong_call("routes takes find, a text, and limit, a number from 1 to 500") }
+    let k = Keeper.known()
+    let made: Vec<Id> = []
+    for f in k.files { if is_made(place, f.path) { for r in routes_in(f) { made.push(r.meta.id.clone()) } } }
+    let found: Vec<RouteReport> = []
+    let done: Vec<(Id, bool, Source)> = []
+    for v in k.table.verdicts {
+        let key = (v.route.clone(), v.tls, v.source)
+        if done.any({ d => d.0 == key.0 && d.1 == key.1 && d.2 == key.2 }) { continue }
+        done.push(key)
+        let places: Vec<str> = []
+        for e in k.table.entries {
+            if e.id != v.route || (e.protocol == .Tls) != v.tls || k.table.served[e.served].source != v.source { continue }
+            let text = "${entry_place(e)} goes to ${served_to(k.table.served[e.served])}"
+            if !places.contains(text) { places.push(text) }
+        }
+        let report = RouteReport { route: "${v.route.space}/${v.route.name}", from: if v.source == .Cluster { "cluster" } else if made.contains(v.route) { "nekyia" } else { "file" }, served: !places.is_empty(), places, more_places: 0, why_not: if v.accepted == "Accepted" { "" } else if v.accepted == "OutsideBoundary" { "The owner has not allowed ${std.text.join(v.outside, ", ")}" } else { refusal_text(v) } }
+        if args.find != "" && !report.route.contains(args.find) && !report.places.any({ p => p.contains(args.find) }) && !report.why_not.contains(args.find) { continue }
+        if report.places.len() > SHOWN_PLACES {
+            report.more_places = report.places.len() - SHOWN_PLACES
+            report.places = report.places.slice(0, SHOWN_PLACES)
+        }
+        found.push(report)
+    }
+    let shown = std.num.min(found.len(), args.limit)
+    std.json.encode(RouteList { v: 1, ok: true, routes: found.slice(0, shown), more: found.len() - shown })
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct ExplainArgs { about: str }
+
+/// The answer to `explain`. Without `code`, the request works as far as Nekyia knows.
+@derive(std.Json, std.JsonSchema)
+struct Explanation {
+    v: u64,
+    ok: bool,
+    about: str,
+    @std.Json(omit_empty)
+    code: str = "",
+    cause: str,
+    @std.Json(omit_empty)
+    route: str = "",
+    /// Where requests go, for each way in.
+    @std.Json(omit_empty)
+    places: Vec<str> = [],
+    /// Routes that look like what was asked.
+    @std.Json(omit_empty)
+    closest: Vec<str> = [],
+    /// The newest faults with this name or number.
+    @std.Json(omit_empty)
+    faults: Vec<FaultRecord> = [],
+    @std.Json(omit_empty)
+    next: Vec<Step> = [],
+}
+
+fn explain_answer(call: ToolCall) -> str needs { Keeper, Hub } {
+    let args = read_args<ExplainArgs>(call) catch { std.json.Bad { .. } => return wrong_call("explain takes about: the number of an error page, or a name such as photos.home.example/path") }
+    let about = args.about.trim()
+    let records = Hub.faults()
+    if is_number_text(about) {
+        let at = records.find_index({ r => r.number == about })
+        let .Some(i) = at else { return failure("FAULT_NOT_FOUND", "No fault with this number is known. Nekyia keeps the last $KEPT_FAULTS since it started", Step { action: "explain NAME", needs: "read" }) }
+        let r = records[i].clone()
+        return std.json.encode(Explanation { v: 1, ok: true, about, code: r.fault.code.clone(), cause: r.fault.cause.clone(), route: r.fault.route.clone(), closest: if r.fault.code == "NO_ROUTE" { closest_routes(Keeper.known().table, r.host) } else { [] }, faults: [r.clone()], next: next_for(r.fault.code, r.host) })
+    }
+    let text = if about.starts_with("https://") { about[8..].clone() } else if about.starts_with("http://") { about[7..].clone() } else { about.clone() }
+    let slash = text.find("/") ?? text.len()
+    let host = std.text.lower(until(until(text, "/"), ":"))
+    let path = if slash == text.len() { "/" } else { plain_path(until(text[slash..], "?")) ?? "" }
+    if !is_host_name(host) || path == "" { return wrong_call("explain takes about: the number of an error page, or a name such as photos.home.example/path") }
+    let k = Keeper.known()
+    let places: Vec<str> = []
+    let route: str = ""
+    let targets: Vec<str> = []
+    let broken: str = ""
+    for a in k.boundary {
+        let found = find_entry(k.table, Ask { address: "", port: a.port, protocol: a.protocol, host: host.clone(), path: path.clone() })
+        let .Some(i) = found else { continue }
+        let e = k.table.entries[i].clone()
+        let served = k.table.served[e.served].clone()
+        let line = "${entry_place(e)} goes to ${served_to(served)}, because of the route ${e.id.space}/${e.id.name}"
+        if places.contains(line) { continue }
+        places.push(line)
+        route = "${e.id.space}/${e.id.name}"
+        for c in served.choices {
+            if c.fault != "" { broken = "The service ${c.name} cannot be used: ${c.fault}" } else if c.targets.is_empty() { broken = "The service ${c.name} has no address that is ready" }
+            for t in c.targets { targets.push(target_text(t)) }
+        }
+    }
+    let past: Vec<FaultRecord> = []
+    for r in records { if r.host == host { past.push(r.clone()) } }
+    if past.len() > 5 { past = past.slice(past.len() - 5, past.len()) }
+    let answer = Explanation { v: 1, ok: true, about, cause: "Requests reach the service", route, places: places.clone(), faults: past }
+    if places.is_empty() {
+        let allowed = k.boundary.any { a => fits_host(a.host, host) }
+        answer.code = if allowed { "NO_ROUTE" } else { "OUTSIDE_BOUNDARY" }
+        answer.cause = if allowed { "No route matches this name and path" } else { "The owner has not allowed this name" }
+        for v in not_served(k.table) { if v.outside.any({ o => fits_host(o.split(":")[0], host) }) { answer.route = "${v.route.space}/${v.route.name}" } }
+        answer.closest = closest_routes(k.table, host)
+    } else {
+        let silent = Hub.silent()
+        for t in targets { if silent.contains(t) { broken = "Nothing takes connections at $t" } }
+        if broken != "" {
+            answer.code = "SERVICE_UNREACHABLE"
+            answer.cause = broken
+        }
+    }
+    answer.next = next_for(answer.code, host)
+    std.json.encode(answer)
+}
+
+fn next_for(code: str, host: str) -> Vec<Step> {
+    match code {
+        "NO_ROUTE" => [Step { action: "expose ${if is_host_name(host) { shell_word(host) } else { "NAME" }} --to ADDRESS:PORT", needs: "operate" }],
+        "OUTSIDE_BOUNDARY" => [Step { action: "sudo nekyia allow ${if is_host_name(host) { shell_word(host) } else { "NAME" }}", needs: "owner" }],
+        "SERVICE_UNREACHABLE" => [Step { action: "check that the service runs at the address and port of the route", needs: "operate" }],
+        "CERTIFICATE_INVALID" => [Step { action: "status", needs: "read" }, Step { action: "put a certificate for this name into the folder", needs: "owner" }],
+        _ => [],
+    }
+}
+
+/// The text before the first `mark`.
+fn until(text: str, mark: str) -> str { text[..text.find(mark) ?? text.len()].clone() }
+
+/// Up to five served names that look most like `host`.
+fn closest_routes(t: Table, host: str) -> Vec<str> {
+    let scored: Vec<(u64, str)> = []
+    for e in t.entries {
+        let text = "${entry_place(e)}, route ${e.id.space}/${e.id.name}"
+        if scored.any({ s => s.1 == text }) { continue }
+        scored.push((if e.host == host { 0 } else { difference(shorten(e.host, 100), shorten(host, 100)) }, text))
+    }
+    scored.sort_by { a, b => a.0.cmp(b.0) }
+    let shown = std.num.min(scored.len(), 5)
+    scored.slice(0, shown).map { s => s.1.clone() }
+}
+
+/// How many letters must change to make `b` from `a`.
+fn difference(a: str, b: str) -> u64 {
+    let row: Vec<u64> = []
+    for j in 0..=b.len() { row.push(j) }
+    for i in 0..a.len() {
+        let corner = row[0]
+        row[0] = i + 1
+        for j in 0..b.len() {
+            let change = corner + if a.byte(i) == b.byte(j) { 0 } else { 1 }
+            corner = row[j + 1]
+            row[j + 1] = std.num.min(change, std.num.min(row[j], row[j + 1]) + 1)
+        }
+    }
+    row[b.len()]
+}
+
+fn is_number_text(text: str) -> bool { text.len() == 8 && std.enc.is_lower_hex(text) }

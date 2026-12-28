@@ -3,6 +3,13 @@ namespace nekyia
 /// Where events are written, one JSON object per line. From Tinctura, `src/log.blood`, commit 1067579.
 pub shareable service Log {
     fn line(text: str);
+    /// Saves a line in the log of changes, also after power loss. False means that it is not saved.
+    fn change(text: str) -> bool {
+        Log.line(text)
+        true
+    }
+    /// The file that could not be written the last time, if there is one.
+    fn stopped() -> Option<str> { .None }
 }
 
 pub layer Log.Output: Log needs { std.sys.Stdio } {

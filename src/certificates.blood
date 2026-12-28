@@ -215,15 +215,19 @@ priv fn on_the_internet() -> bool needs { std.sys.Fs } {
     has_public(std.sys.Fs.read_text("/proc/net/fib_trie") catch { std.sys.IoError { .. } | std.Malformed { .. } => return false })
 }
 
+/// Whether one of the addresses in this list is public.
+priv fn has_public(table: str) -> bool { local_addresses(table).any({ a => is_public(a) }) }
+
 /// Reads the list of addresses that Linux keeps. An address of this server is followed by
 /// `/32 host LOCAL`.
-priv fn has_public(table: str) -> bool {
+priv fn local_addresses(table: str) -> Vec<str> {
+    let found: Vec<str> = []
     let last: str = ""
     for line in table.lines() {
         let text = line.trim()
-        if text.starts_with("|-- ") { last = text[4..].clone() } else if text == "/32 host LOCAL" && is_public(last) { return true }
+        if text.starts_with("|-- ") { last = text[4..].clone() } else if text == "/32 host LOCAL" && !found.contains(last) { found.push(last.clone()) }
     }
-    false
+    found
 }
 
 priv fn is_public(address: str) -> bool {

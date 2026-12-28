@@ -17,3 +17,29 @@ Every answer that is not `ok` has a fixed code, a plain cause and what to do nex
 | `TRAFFIC_STOPPED` | The network gave an error that Nekyia cannot handle, so it stopped | The system starts it again. If it repeats, use `report` |
 | `CERTIFICATE_INVALID` | A certificate is damaged, expired, or does not fit its key or its names. The one before it stays in use | Repair the certificate in the folder, or check the program that makes it |
 | `HTTPS_NOT_SAFE` | This server has a public address. Blood's encryption is not audited, so Nekyia opens no HTTPS there | Use Nekyia on a server at home, or let the service do its own encryption |
+| `APPROVAL_NEEDED` | Only the owner can do this | Give the owner the exact command in `next`. An agent never runs it itself |
+| `CHANGES_PAUSED` | The emergency stop is on | The owner runs `sudo nekyia resume` |
+| `CHANGE_LIMIT_REACHED` | There were too many changes in the last hour | Wait until the time in `until`, or the owner runs `sudo nekyia limit NUMBER` |
+| `CHANGE_LIMIT_DAMAGED` | The file with the change limit cannot be read, so the usual limit counts | The owner runs `sudo nekyia limit NUMBER` |
+| `CHANGES_NOT_SAFE` | The log of changes or the earlier routes cannot be read or written | Check the data folder and the free space |
+| `PREVIEW_OUTDATED` | The change would do something else than the preview that was confirmed | Read the new preview, and confirm that one |
+| `ROUTE_CONFLICT` | Another route already uses this name and path | Look at that route, and remove it or take another name |
+| `ROUTE_NOT_FOUND` | No route has this name | Look at `routes` |
+| `ROUTE_NOT_CLEAR` | More than one route has this name | Give the whole name of the route, such as `nekyia/photos-home-example` |
+| `ROUTE_NOT_OWN` | Nekyia did not make this route, so it does not remove it | Remove it where it was made: in its file or in the cluster |
+| `TARGET_NOT_POSSIBLE` | This address leads back to Nekyia, or is not the address of one service | Use the address of the service |
+| `CHANGE_NOT_FOUND` | This change cannot be undone, because its number is unknown or too old | Look at `undo` without a number |
+| `NAME_NOT_ALLOWED` | The owner's command needs a name that is allowed, and there is none like it | Look at `status` |
+| `BOUNDARY_BY_HAND` | `gateway.yaml` has settings that the command would lose | The owner changes the file by hand |
+| `FAULT_NOT_FOUND` | No fault has this number. Nekyia keeps the last 200 since it started | Use `explain` with the name |
+| `REPAIR_STOPPED` | The same file was damaged again after two repairs in an hour | Find out what damages it, then use `doctor --repair` |
+| `PORT_IN_USE` | Another program uses a port that Nekyia needs | Stop that program, or give it another port |
+| `CANNOT_LISTEN` | The system does not let Nekyia open a port or its socket | The owner checks that Nekyia runs as its system service |
+| `CERTIFICATE_EXPIRES_SOON` | A certificate expires in less than two weeks | The owner checks the program that renews it |
+| `DNS_MISSING` | A served name has no address on this network | Add a record for the name in the router or DNS server |
+| `DNS_ELSEWHERE` | A served name points to another server | Change the record, unless something between them passes requests on |
+| `SERVER_NOT_RUNNING` | Nothing answers on the socket | The owner starts Nekyia |
+| `NOT_ALLOWED` | This user may not open the socket | The owner adds the user to the group `nekyia` |
+| `STORE_IN_USE` | Another Nekyia uses the same data folder | The owner stops the other one |
+| `REPORT_NOT_SAVED` | The report cannot be written into the current folder | Run `report` in a folder where this user can write |
+| `UNKNOWN_COMMAND` | This command or tool does not exist | Look at `cause` for the ones that do |

@@ -197,7 +197,7 @@ log = open(folder + "/log", "w+")
 
 def start():
     global running
-    running = subprocess.Popen([program, "serve", "--data", data, "--routes", routes, "--certificates", certificates, "--listen", "127.0.0.1"], stderr=log, stdout=log)
+    running = subprocess.Popen([program, "serve", "--data", data, "--routes", routes, "--certificates", certificates, "--listen", "127.0.0.1", "--socket", folder + "/nekyia.sock"], stderr=log, stdout=log)
     for _ in range(100):
         try: return socket.create_connection(("127.0.0.1", WEB), 1).close()
         except OSError: time.sleep(0.1)

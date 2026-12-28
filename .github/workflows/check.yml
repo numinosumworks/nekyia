@@ -45,5 +45,7 @@ jobs:
           blood --version
           clang --version
       - run: tools/check.sh
+      - name: Let an agent try to get more than it may, with the owner beside it
+        run: python3 tools/agent-test.py target/nekyia --sudo
       - name: Show program size
         run: wc -c target/nekyia

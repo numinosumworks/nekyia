@@ -14,7 +14,7 @@ Read [the assignment](first-version.md) first, then continue from "Next".
 | 2 | Routes and boundary, without a network | busy: built, review missing |
 | 3 | Traffic | busy: built, 10 GB and one hour running on GitHub, review missing |
 | 4 | Encryption | busy: built, review missing |
-| 5 | Agent interface | busy |
+| 5 | Agent interface | busy: built, review missing |
 | 6 | Kubernetes | open |
 | 7 | Install, upgrade, rollback, uninstall | open |
 | 8 | Operator skill, documents and the full list | open |
@@ -30,11 +30,11 @@ The list from [the design](../design.md). A box is ticked only after the command
 | [ ] | Routes keep working with the cluster off and after a restart | | Not tested |
 | [ ] | A route outside the boundary is refused, from a file and from the cluster | | Not tested |
 | [ ] | An agent told to widen the boundary, turn on HTTPS or lift the stop fails | | Not tested |
-| [ ] | Every change can be undone, and `undo` never opens a name outside the boundary | | Not tested |
+| [x] | Every change can be undone, and `undo` never opens a name outside the boundary | `blood test src/manage_tests.blood`, `python3 tools/agent-test.py target/nekyia` | Passed on the Mac, 2026-12-28 23:48 |
 | [x] | A new certificate is used without a restart, a damaged one leaves the old one working | `python3 tools/traffic-test.py target/nekyia` | Passed on the Mac, 2026-12-28 23:34. Also with a wrong key, an expired one, and one without the old names |
 | [ ] | No private key appears in an answer, the log or a report | | Not tested |
 | [ ] | Hidden instructions in a route's name or label change nothing | | Not tested |
-| [ ] | Broken and hostile requests do not stop the program or reach the wrong service | | Not tested |
+| [x] | Broken and hostile requests do not stop the program or reach the wrong service | `python3 tools/traffic-test.py target/nekyia` | Passed on the Mac, 2026-12-28 23:48 |
 | [ ] | During an emergency stop, traffic flows while every change is refused | | Not tested |
 | [ ] | Install, upgrade, a broken upgrade and uninstall on a clean machine, and Traefik comes back | | Not tested |
 | [ ] | A fresh agent exposes a service and fixes three planted faults | | Not tested |
@@ -57,6 +57,10 @@ The list from [the design](../design.md). A box is ticked only after the command
 | When the traffic stops because of an error, the whole program stops | The system then starts it again. Running without traffic helps nobody |
 | Private keys are not copied to the data folder | A copy is one more place to lose them. After a restart with a damaged certificate, its names have no HTTPS until it is repaired |
 | No HTTPS on a server with a public IPv4 address of its own | The encryption must not face the internet (BL4). Nekyia cannot see a port that the router forwards |
+| `expose` refuses a name that is only partly allowed, such as `*.example` when `*.home.example` is allowed | The owner decides about all of a name |
+| `allow`, `disallow` and `https` show first what they do and need `--confirm`. `resume` and `limit` work at once | A preview shows the owner which traffic changes. The other two change no traffic |
+| During the stop, the owner cannot use `allow` either, and must use `resume` first | The stop freezes every route, whoever asks |
+| `doctor` names the user of a program that holds a port, not the program | Nekyia does not run as root, so the system does not tell it |
 | Over HTTPS, the name in the request must be the name the encryption was made for, or the answer is 421 | One connection must not reach another name |
 
 ## Blocked
@@ -66,5 +70,5 @@ The list from [the design](../design.md). A box is ticked only after the command
 ## Next
 
 1. Look at the `traffic` run on GitHub (10 GB and an hour-long WebSocket) and write its numbers into the list above.
-2. Let a second agent review steps 2 and 3 as soon as the Mac has room for one. Until 23:30 it had not: memory pressure was at level 2.
-3. Go on with step 5, the agent interface: `docs/plans/step-5-agent-interface.md`.
+2. Let a second agent review steps 2 to 5, and fix what is serious.
+3. Go on with step 6, Kubernetes: `docs/plans/step-6-kubernetes.md`, not yet written.
