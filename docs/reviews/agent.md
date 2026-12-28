@@ -25,3 +25,31 @@ This list was made before `src/` or the existing tests were opened. "Agent" mean
 17. A private key in the certificate folder, and secrets in route files or in a request's address, do not appear in `status`, `doctor`, `report`, `explain` or the log.
 18. `undo` of the same change twice, of an unknown number, of a negative or huge number, and of a change older than the last 50 gives an error and changes nothing.
 19. A repair stops after the third time in an hour, shows `REPAIR_STOPPED`, and does not remove a route file made by hand.
+
+## What became of the list
+
+The tests are in `src/review_agent_tests.blood` (`blood test src/review_agent_tests.blood`) and `tools/review-agent.py` (`python3 tools/review-agent.py target/nekyia`). They ran on the reviewer's Mac on 29 December 2026. Tests that fail show faults that are not repaired yet, and must not be loosened.
+
+- **`blood test`:** 13 tests, 4 pass and 9 fail.
+- **`tools/review-agent.py`:** 67 checks, 50 pass and 17 fail.
+
+| Number | Where | Result |
+|---|---|---|
+| 1, 2 | `rights` | Pass. `connect`, `upgrade` and `rollback` do not exist yet, so they answer `UNKNOWN_COMMAND` |
+| 3 | "names next to the boundary stay outside" | Pass |
+| 4 | "passing on unopened…", "a slash at the end…", "a wide name…", `takeover` | Fail |
+| 5 | "two names never get the same file" | Fails. No file outside the folder of Nekyia was written: names are checked first |
+| 6 | Read in the code, and an existing test in `src/manage_tests.blood` | No own test |
+| 7 | Read in the code, and existing tests | No own test |
+| 8 | `rights`, with twenty agents at once | Pass. The restart is in an existing test |
+| 9, 18 | "an undo after the boundary became narrower…" | Pass |
+| 10, 11 | "a confirmation is of no use…", "undo does not push out…" | The first passes, the second fails |
+| 12 | "a change is in the log…" | Pass. Refused commands of the owner are not logged |
+| 13 | "a path given by an agent…", "a name in a route file…", `terminal` | Fail |
+| 14 | `rights`, `dates`, `large`, "an agent cannot make answers so large…" | Broken requests pass, the other three fail |
+| 15 | `lockout`, `slow` | Fail |
+| 16 | `files` | Pass |
+| 17 | `takeover` | Pass for the private key. Other secrets have no own test |
+| 19 | Read in the code, and an existing test | No own test |
+
+Added while reading the code: "a name that means this server…" and `loop`, which fail.
