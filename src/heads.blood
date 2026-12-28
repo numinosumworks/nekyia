@@ -186,7 +186,8 @@ priv fn read_headers(text: [u8]) -> Carried fails { Unclear } {
         while colon < line.len() && line[colon] != ':' { colon += 1 }
         if colon == line.len() || !is_token(line[..colon]) { fail unclear("a header has no valid name") }
         let value = std.bytes.trim_ascii(line[colon + 1..])
-        if !is_plain(value) { fail unclear("a header holds characters that are not allowed") }
+        // Looks at all of it, because cutting off spaces also cuts off some control characters.
+        if !is_plain(line[colon + 1..]) { fail unclear("a header holds characters that are not allowed") }
         let name = lossy(line[..colon])
         // Text that is not UTF-8 would change on the way.
         let .Some(text_value) = (try std.text.from_utf8_slice(value)).ok() else { fail unclear("a header is not UTF-8") }

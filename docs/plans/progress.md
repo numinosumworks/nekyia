@@ -44,10 +44,17 @@ The list from [the design](../design.md). A box is ticked only after the command
 
 | Choice | Why |
 |---|---|
-| Traffic runs on a few threads that each watch many connections, not on one thread per connection as in Tinctura | Blood allows about 254 waiting threads. Browsers keep idle connections open, so a few devices, or one hostile one, could use them all |
+| One thread carries all traffic and watches every connection, instead of one thread per connection as in Tinctura | Blood allows about 254 waiting threads. Browsers keep idle connections open, so a few devices, or one hostile one, could use them all |
 | Bodies are copied by Nekyia itself, not by Blood's web server | Blood's web server keeps uploads in memory, and its `Spool` option is not finished |
 | Nekyia reads the start of a request itself instead of with `http.next_head` | Blood's reader refuses methods it does not know, such as `PROPFIND`, which calendars and file servers need |
 | Slow and large tests run on GitHub's machines | The owner's Mac was short of memory the whole evening |
+| At most 1024 connections, with at most about 64 KB waiting in each buffer | Keeps memory limited. With 1024 visitors that all read slowly at the same time, it can still pass 50 MB |
+| The address of the visitor is not sent to services, and what a visitor claims about it is removed | Blood does not report the address without C code, and services trust these headers |
+| Parts of a route that Nekyia does not know make the route refused | Serving half of what a route says can open more than its author wanted |
+| Only WebSocket may change the protocol of a connection | Nekyia could not read the requests after another change |
+| The boundary is always the owner's own file, also with a cluster. Gateways in the cluster can only make it narrower | Otherwise anyone who can change the cluster could widen it |
+| Routes from the cluster cannot point at Nekyia's own server or at a name outside the cluster | They would reach services that listen only for this server |
+| When the traffic stops because of an error, the whole program stops | The system then starts it again. Running without traffic helps nobody |
 
 ## Blocked
 
@@ -55,4 +62,6 @@ The list from [the design](../design.md). A box is ticked only after the command
 
 ## Next
 
-Go on with [step 3](step-3-traffic.md): `src/flow.blood` and `src/traffic.blood`. Read the review of step 2 when it arrives.
+1. Look at the `traffic` run on GitHub (10 GB and an hour-long WebSocket) and write its numbers into the list above.
+2. Let a second agent review steps 2 and 3 as soon as the Mac has room for one. Until 23:30 it had not: memory pressure was at level 2.
+3. Write the plan for step 4, encryption.

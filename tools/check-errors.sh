@@ -2,7 +2,7 @@
 # Fails when the code uses an error code that docs/errors.md does not explain, or the other way round.
 set -eu
 cd "$(dirname "$0")/.."
-codes='[A-Z]{3,}(_[A-Z]+)+'
+codes='[A-Z]{2,}(_[A-Z]+)+'
 used=$(find src -name '*.blood' ! -name '*_tests.blood' -exec grep -hoE "\"$codes\"" {} + | tr -d '"' | sort -u)
 explained=$(grep -oE "\`$codes\`" docs/errors.md | tr -d '`' | sort -u)
 [ -n "$used" ]

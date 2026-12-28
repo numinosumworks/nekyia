@@ -1,0 +1,124 @@
+namespace nekyia
+
+/// The largest file with routes that is read.
+const MAX_ROUTE_FILE: u64 = 1_048_576
+
+/// Where Nekyia reads and writes.
+@derive(std.Eq)
+pub struct Folders {
+    /// Only Nekyia writes here: the boundary, the routes made with `expose`, and saved copies.
+    data: str,
+    /// Route files made by hand.
+    routes: str,
+    certificates: str,
+}
+
+/// A file with the text that is in use.
+@derive(std.Eq, std.Json)
+pub struct UsedFile { path: str, text: str }
+
+/// A file that cannot be used as it is now. When `kept`, its last working version is still in use.
+@derive(std.Eq, std.Json, std.Show)
+pub struct FileFault { path: str, at: str, why: str, kept: bool }
+
+pub struct Loaded { world: World, files: Vec<UsedFile>, faults: Vec<FileFault> }
+
+@derive(std.Json)
+priv struct SavedFiles { v: u64, sum: str, files: Vec<UsedFile> }
+
+/// Reads every route file. For a damaged one, the version in `used` stays.
+priv fn load_files(folders: Folders, used: Vec<UsedFile>) -> Loaded needs { std.sys.Fs } {
+    let loaded = Loaded { world: World { source: .Files }, files: [], faults: [] }
+    let paths: Vec<str> = []
+    for folder in ["${folders.data}/routes", folders.routes.clone()] {
+        let entries = std.sys.Fs.list(folder) catch { std.sys.IoError { kind, .. } => {
+            // A folder that cannot be read is no reason to stop serving what was in it.
+            if !(kind is .NotFound) {
+                loaded.faults.push(FileFault { path: folder.clone(), at: "", why: "the folder cannot be read", kept: true })
+                for u in used { if u.path.starts_with("$folder/") { paths.push(u.path.clone()) } }
+            }
+            []
+        } }
+        let names: Vec<str> = []
+        for e in entries { if !e.name.starts_with(".") && (e.name.ends_with(".yaml") || e.name.ends_with(".yml") || e.name.ends_with(".json")) { names.push("$folder/${e.name}") } }
+        names.sort()
+        paths.append_move(move names)
+    }
+    for path in paths {
+        let before = used.get_cloned(used.find_index({ u => u.path == path }) ?? std.u64.MAX)
+        let fault = try { read_route_file(mut loaded, path)?; continue } catch { Damaged { at, why } => FileFault { path: path.clone(), at: at.clone(), why: why.clone(), kept: false } }
+        if before is .Some(old) && (try add_file(mut loaded, path, old.text)).is_ok() { fault.kept = true }
+        loaded.faults.push(fault)
+    }
+    loaded
+}
+
+/// Uses only what was saved, without looking at the files.
+priv fn load_used(used: Vec<UsedFile>) -> Loaded {
+    let loaded = Loaded { world: World { source: .Files }, files: [], faults: [] }
+    for u in used {
+        try { add_file(mut loaded, u.path, u.text)? } catch { Damaged { at, why } => loaded.faults.push(FileFault { path: u.path.clone(), at: at.clone(), why: why.clone(), kept: false }) }
+    }
+    loaded
+}
+
+priv fn read_route_file(mut loaded: Loaded, path: str) needs { std.sys.Fs } fails { Damaged } {
+    let text = try { read_small(path)? } catch {
+        std.sys.IoError { .. } => fail Damaged { at: "", why: "the file cannot be read" },
+        std.Malformed { .. } => fail Damaged { at: "", why: "the file is not text, or larger than 1 MB" },
+    }
+    add_file(mut loaded, path, text)?
+}
+
+priv fn read_small(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if std.sys.Fs.stat(path)?.len > MAX_ROUTE_FILE { fail std.Malformed { at: 0 } }
+    std.sys.Fs.read_text(path)?
+}
+
+/// Adds the objects of one file, or nothing when any of them cannot be used.
+priv fn add_file(mut loaded: Loaded, path: str, text: str) fails { Damaged } {
+    let world = World { source: .Files }
+    read_objects(mut world, text)?
+    if world.gateways.len() > 0 || world.classes.len() > 0 { fail Damaged { at: "", why: "only the owner sets the boundary, with sudo nekyia allow, so a Gateway may not be in a route file" } }
+    let both = loaded.world.clone()
+    both.routes.append_cloned(world.routes)
+    both.services.append_cloned(world.services)
+    both.slices.append_cloned(world.slices)
+    both.grants.append_cloned(world.grants)
+    both.spaces.append_cloned(world.spaces)
+    // Two files that describe the same service could send requests to the wrong one.
+    for r in world.routes { if both.routes.filter({ o => o.tls == r.tls && o.meta.id == r.meta.id }).len() > 1 { fail given_twice(r.meta.id) } }
+    for s in world.services { if both.services.filter({ o => o.id == s.id }).len() > 1 { fail given_twice(s.id) } }
+    loaded.world = both
+    loaded.files.push(UsedFile { path: path.clone(), text: text.clone() })
+}
+
+priv fn given_twice(id: Id) -> Damaged { Damaged { at: "${id.space}/${id.name}", why: "it is defined twice" } }
+
+/// The boundary in the owner's file. Without a file, nothing is allowed.
+priv fn read_boundary(folders: Folders) -> Vec<Gateway> needs { std.sys.Fs } fails { Damaged } {
+    let path = "${folders.data}/gateway.yaml"
+    if !(std.sys.Fs.exists(path) ?? true) { return [] }
+    let text = try { read_small(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => fail Damaged { at: path, why: "the file cannot be read" } }
+    let world = World { source: .Files }
+    read_objects(mut world, text)?
+    world.gateways.clone()
+}
+
+/// Saves what is in use, for the next start.
+priv fn save_used(folders: Folders, files: Vec<UsedFile>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let saved = SavedFiles { v: 1, sum: sum_of(files), files: files.clone() }
+    std.sys.Fs.write_atomic("${folders.data}/saved/files.json", std.bytes.of_str(std.json.encode(saved)))?
+}
+
+/// What was in use when Nekyia last ran. A damaged copy counts as none.
+priv fn read_used(folders: Folders) -> Vec<UsedFile> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("${folders.data}/saved/files.json") catch { std.sys.IoError { .. } | std.Malformed { .. } => return [] }
+    let saved = std.json.decode<SavedFiles>(text) catch { std.json.Bad { .. } => return [] }
+    if saved.sum != sum_of(saved.files) { return [] }
+    saved.files.clone()
+}
+
+priv fn sum_of(files: Vec<UsedFile>) -> str { sha256_hex(std.json.encode(files)) }
+
+priv fn sha256_hex(data: [u8]) -> str { std.enc.hex_str(std.crypto.sha256(data)) }

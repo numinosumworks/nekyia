@@ -1,0 +1,34 @@
+namespace nekyia
+
+priv fn one_route(targets: Vec<Target>) -> Table {
+    Table {
+        entries: [Entry { address: "", port: 80, protocol: .Http, host: "a.example", fit: Match { path: "/" }, created: "", id: Id { space: "default", name: "a" }, served: 0 }],
+        served: [Served { source: .Files, route: Id { space: "default", name: "a" }, request: [], answer: [], redirect: .None, choices: [Choice { name: "default/a", weight: 1, targets: targets.clone(), fault: "" }] }],
+    }
+}
+
+priv fn way_of(mut s: HubState, host: str) -> Way { decide_way(mut s, Ask { address: "", port: 80, protocol: .Http, host: host.clone(), method: "GET", path: "/", query: "", headers: [] }) }
+
+test "a silent address is tried last, but still tried" {
+    let s = HubState { table: one_route([Target { host: "10.0.0.1", port: 80 }, Target { host: "10.0.0.2", port: 80 }]), silent: ["10.0.0.1:80"] }
+    for _ in 0..4 {
+        let Way.Pass { targets, .. } = way_of(mut s, "a.example") else { assert false; return }
+        assert targets.len() == 2 && targets[0].text() == "10.0.0.2:80"
+    }
+}
+
+test "a name without an address yet gives 503, and later its address" {
+    let s = HubState { table: one_route([Target { host: "nas.lan", port: 80 }]) }
+    let Way.Fault { fault } = way_of(mut s, "a.example") else { assert false; return }
+    assert fault.status == 503 && fault.code == "SERVICE_UNREACHABLE"
+    s.addresses.insert("nas.lan", ["10.0.0.9"])
+    assert way_of(mut s, "a.example") is .Pass { .. }
+}
+
+test "no route and outside the boundary are different faults, with one status for the visitor" {
+    let s = HubState { table: one_route([]), boundary: [Allowed { host: "*.example", port: 80, protocol: .Http }] }
+    for (host, code) in [("b.example", "NO_ROUTE"), ("a.other", "OUTSIDE_BOUNDARY")] {
+        let Way.Fault { fault } = way_of(mut s, host) else { assert false; return }
+        assert fault.status == 404 && fault.code == code
+    }
+}

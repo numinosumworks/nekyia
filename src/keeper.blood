@@ -1,0 +1,114 @@
+namespace nekyia
+
+/// What the keeper knows, for the tools.
+pub struct Known {
+    boundary: Vec<Allowed> = [],
+    /// Why the boundary could not be read, or empty. Then the last working one stays.
+    boundary_fault: str = "",
+    files: Vec<UsedFile> = [],
+    faults: Vec<FileFault> = [],
+    worlds: Vec<World> = [],
+    table: Table = Table {},
+}
+
+/// Keeps the routes: reads them, saves the last working version, and gives them to the traffic.
+pub shareable service Keeper {
+    /// Loads what was in use before, so that traffic flows at once.
+    fn start();
+    /// Looks whether anything changed, and uses it.
+    fn refresh();
+    fn known() -> Known;
+}
+
+pub layer Keeper.Live(folders: Folders): Keeper needs { Hub, Log, std.sys.Fs, std.sys.Clock } {
+    let state: Shared<Mutex<Known>> = Shared.new_mutex<Known>(Known {})
+    defer free_known(move state)
+
+    fn start() {
+        Shared.with_mutex<Known, ()>(state) { mut k =>
+            k.files = read_used(folders)
+            refresh_known(folders, mut k)
+        }
+    }
+
+    fn refresh() { Shared.with_mutex<Known, ()>(state) { mut k => refresh_known(folders, mut k) } }
+
+    fn known() -> Known { Shared.with_mutex<Known, Known>(state) { mut k => k.clone() } }
+}
+
+priv fn free_known(move state: Shared<Mutex<Known>>) { Shared.release_mutex<Known>(move state) }
+
+priv fn refresh_known(folders: Folders, mut k: Known) needs { Hub, Log, std.sys.Fs, std.sys.Clock } {
+    let boundary = k.boundary.clone()
+    let fault: str = ""
+    let gateways = k.worlds.get_cloned(0).map({ move w => w.gateways.clone() }) ?? []
+    try {
+        gateways = read_boundary(folders)?
+        boundary = boundary_of(gateways)
+    } catch { Damaged { at, why } => fault = "$at: $why" }
+    let loaded = load_files(folders, k.files)
+    let same = boundary == k.boundary && fault == k.boundary_fault && loaded.files == k.files && loaded.faults == k.faults
+    if same && k.worlds.len() > 0 { return }
+    if loaded.files != k.files {
+        try { save_used(folders, loaded.files)? } catch { std.sys.IoError { path, .. } => log_event(Event { event: "routes not saved", about: path.clone(), code: "STORE_FAILED" }) }
+    }
+    for f in loaded.faults { if !k.faults.contains(f) { log_event(Event { event: "route file not used", about: f.path.clone(), code: "ROUTE_FILE_DAMAGED", cause: "${f.at}: ${f.why}" }) } }
+    if fault.len() > 0 && fault != k.boundary_fault { log_event(Event { event: "boundary not used", about: "gateway.yaml", code: "BOUNDARY_DAMAGED", cause: fault.clone() }) }
+    let world = loaded.world.clone()
+    world.gateways = gateways
+    let table = build_table(boundary, [world.clone()])
+    for v in table.verdicts {
+        let before = k.table.verdicts.find_index({ o => o.source == v.source && o.tls == v.tls && o.route == v.route && o.parent == v.parent })
+        if before is .Some(i) && k.table.verdicts[i].accepted == v.accepted && k.table.verdicts[i].hosts == v.hosts { continue }
+        log_event(Event { event: if v.accepted == "Accepted" { "route served" } else { "route not served" }, about: "${v.route.space}/${v.route.name}", code: if v.accepted == "OutsideBoundary" { "OUTSIDE_BOUNDARY" } else if v.accepted == "Accepted" { "" } else { "ROUTE_REFUSED" }, cause: if v.accepted == "Accepted" { "" } else { v.accepted.clone() } })
+    }
+    k.boundary = boundary
+    k.boundary_fault = fault
+    k.files = loaded.files.clone()
+    k.faults = loaded.faults.clone()
+    k.worlds = [move world]
+    Hub.use_table(table, k.boundary)
+    k.table = table
+}
+
+/// Looks for changed files until the program stops.
+priv fn watch_files() needs { Keeper, std.sys.Clock } {
+    while !std.tasks.scope_cancelled() {
+        std.sys.Clock.sleep(std.time.millis(2000))
+        Keeper.refresh()
+    }
+}
+
+/// Finds the addresses of services with a name, and tries services that did not answer.
+priv fn watch_services() needs { Hub, Gate, std.sys.Dns, std.sys.Net, std.sys.Clock } {
+    let next_names: u64 = 0
+    let known: Vec<str> = []
+    while !std.tasks.scope_cancelled() {
+        let names = Hub.outside_names()
+        if std.sys.Clock.now() >= next_names || names != known {
+            for name in names {
+                // While a name cannot be looked up, its last addresses stay in use.
+                if (try std.sys.Dns.resolve(name)).ok() is .Some(found) { Hub.set_addresses(name, found) }
+            }
+            known = names
+            next_names = std.sys.Clock.now() + 30_000_000_000
+        }
+        for text in Hub.silent() {
+            let at = std.sys.SocketAddr.parse(text) catch { std.Malformed { .. } => continue }
+            Gate.heard(at, answers_at(at))
+        }
+        std.sys.Clock.sleep(std.time.millis(3000))
+    }
+}
+
+/// Whether something takes connections at this address.
+priv fn answers_at(at: std.sys.SocketAddr) -> bool needs { std.sys.Net } {
+    let tried = try std.sys.Net.connect(at, .Some(std.os.Timespec { sec: 2, nsec: 0 }))
+    match move tried {
+        .Ok(fd) => {
+            std.sys.Net.close_quiet(move fd)
+            true
+        }
+        .Err(_) => false,
+    }
+}

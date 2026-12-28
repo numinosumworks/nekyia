@@ -1,0 +1,190 @@
+namespace nekyia
+
+/// Sends everything for `a.example` to one service, and `r.example` somewhere else.
+layer Gate.One: Gate {
+    fn decide(ask: Ask) -> Way {
+        if ask.host == "r.example" { return .Redirect { to: Redirect { scheme: "https", path: .Some("/new"), prefix: true }, prefix: "/old" } }
+        if ask.host != "a.example" { return .Fault { fault: Fault { status: 404, code: "NO_ROUTE", cause: "secret cause" } } }
+        let one = std.sys.SocketAddr.localhost(1)
+        .Pass { route: "default/a", service: "default/a", targets: [one, one], request: [], answer: [] }
+    }
+    fn may_open(_address: str, _port: u16, host: str) -> bool { host == "open.example" }
+    fn save_fault(_host: str, _method: str, _path: str, _fault: Fault) -> str { "n7" }
+    fn heard(_target: std.sys.SocketAddr, _answered: bool) {}
+}
+
+priv fn text(b: std.bytes.Bytes) -> str { std.text.from_utf8_lossy(b) }
+
+/// A connection that sent `data` and, if it needs a service, has one.
+priv fn started(data: str) -> Flow needs { Gate } {
+    let f = Flow.new("", 80, false)
+    f.from_client.push_str(data)
+    advance(mut f)
+    if f.stage == .Connect {
+        reached(mut f)
+        advance(mut f)
+    }
+    f
+}
+
+priv fn answers(mut f: Flow, data: str) needs { Gate } {
+    f.from_service.push_str(data)
+    advance(mut f)
+}
+
+const GET: str = "GET /x HTTP/1.1\r\nHost: a.example\r\n\r\n"
+
+test "a request and its answer pass, and the next one can follow" {
+    provide { Gate.One } {
+        let f = started("$GET$GET")
+        assert f.stage == .Passing && text(f.to_service).starts_with("GET /x HTTP/1.1\r\nHost: a.example\r\n")
+        assert text(f.from_client) == GET
+        answers(mut f, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi")
+        assert text(f.to_client) == "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"
+        assert f.stage == .Connect
+    }
+}
+
+test "an answer in pieces, in chunks, and until the end" {
+    provide { Gate.One } {
+        let f = started(GET)
+        for c in ["HTTP/1.1 200 OK\r\nTransfer-Enc", "oding: chunked\r\n\r\n", "3", "\r\nab", "c\r", "\n0\r\nX: y\r\n", "\r\n"] { answers(mut f, c) }
+        assert text(f.to_client).contains("\r\n\r\n2\r\nab\r\n1\r\nc\r\n0\r\n\r\n") && f.stage == .Start
+        let g = started(GET)
+        answers(mut g, "HTTP/1.0 200 OK\r\n\r\nab")
+        assert g.stage == .Passing
+        g.service_ended = true
+        advance(mut g)
+        assert text(g.to_client).ends_with("\r\n\r\n2\r\nab\r\n0\r\n\r\n") && g.stage == .Start
+    }
+}
+
+test "an answer that is cut off is never shown as complete" {
+    provide { Gate.One } {
+        for start in ["Content-Length: 5\r\n\r\nab", "Transfer-Encoding: chunked\r\n\r\n2\r\nab\r\n"] {
+            let f = started(GET)
+            answers(mut f, "HTTP/1.1 200 OK\r\n$start")
+            f.service_ended = true
+            advance(mut f)
+            assert f.stage == .Gone && !text(f.to_client).contains("0\r\n\r\n")
+        }
+    }
+}
+
+test "data of a request is counted, and the rest is the next request" {
+    provide { Gate.One } {
+        let f = started("POST / HTTP/1.1\r\nHost: a.example\r\nContent-Length: 3\r\n\r\nabcGET /evil")
+        assert text(f.to_service).ends_with("\r\n\r\nabc") && text(f.from_client) == "GET /evil"
+        let g = started("POST / HTTP/1.1\r\nHost: a.example\r\nTransfer-Encoding: chunked\r\n\r\n3;x=y\r\nabc\r\n0\r\nA: b\r\n\r\nGET /evil")
+        assert text(g.to_service).ends_with("\r\n\r\n3\r\nabc\r\n0\r\n\r\n") && text(g.from_client) == "GET /evil"
+    }
+}
+
+test "chunks that do not follow the rules end the connection" {
+    provide { Gate.One } {
+        for bad in ["zz\r\n", "3\r\nabcd\r\n", "-1\r\n", "3\nabc\n", "fffffffffffffffff\r\n", "0x3\r\nabc\r\n"] {
+            let f = started("POST / HTTP/1.1\r\nHost: a.example\r\nTransfer-Encoding: chunked\r\n\r\n$bad")
+            assert text(f.to_client).starts_with("HTTP/1.1 400 ") && f.stage == .Last
+        }
+    }
+}
+
+test "an early answer ends the connection, so that data is never taken for a request" {
+    provide { Gate.One } {
+        let f = started("POST / HTTP/1.1\r\nHost: a.example\r\nContent-Length: 99\r\n\r\n")
+        answers(mut f, "HTTP/1.1 413 Too Large\r\nContent-Length: 0\r\n\r\n")
+        assert f.stage == .Last && text(f.to_client).contains("Connection: close\r\n")
+        let g = started("POST / HTTP/1.1\r\nHost: nowhere.example\r\nContent-Length: 40\r\n\r\n$GET")
+        assert g.stage == .Last && text(g.to_client).starts_with("HTTP/1.1 404 ")
+    }
+}
+
+test "a page with a fault says only its number" {
+    provide { Gate.One } {
+        let f = started("GET / HTTP/1.1\r\nHost: nowhere.example\r\n\r\n")
+        let page = text(f.to_client)
+        assert page.contains("Number: n7") && f.stage == .Start
+        for hidden in ["secret", "NO_ROUTE", "nekyia", "Nekyia", "nowhere.example"] { assert !page.contains(hidden) }
+        assert !text(started("HEAD / HTTP/1.1\r\nHost: nowhere.example\r\n\r\n").to_client).contains("Number")
+        assert started("nonsense\r\n\r\n").stage == .Last
+    }
+}
+
+test "a WebSocket passes both ways after both sides agree" {
+    provide { Gate.One } {
+        let ask = "GET /ws HTTP/1.1\r\nHost: a.example\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: k\r\n\r\n"
+        let f = started("${ask}early")
+        assert text(f.to_service).contains("Upgrade: websocket\r\n") && !text(f.to_service).contains("early")
+        answers(mut f, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: a\r\n\r\nhello")
+        assert f.stage == .Tunnel && text(f.to_client).ends_with("\r\n\r\nhello") && text(f.to_service).ends_with("early")
+        // When the service does not agree, what follows is an ordinary request.
+        let g = started("$ask$GET")
+        answers(mut g, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+        assert g.stage == .Connect && text(g.to_service).starts_with("GET /x ")
+        // A service cannot change the protocol by itself.
+        let h = started(GET)
+        answers(mut h, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+        assert text(h.to_client).starts_with("HTTP/1.1 502 ")
+    }
+}
+
+test "the go-ahead for data passes" {
+    provide { Gate.One } {
+        let f = started("POST / HTTP/1.1\r\nHost: a.example\r\nExpect: 100-continue\r\nContent-Length: 1\r\n\r\n")
+        assert text(f.to_service).contains("Expect: 100-continue\r\n")
+        answers(mut f, "HTTP/1.1 100 Continue\r\n\r\n")
+        assert text(f.to_client) == "HTTP/1.1 100 Continue\r\n\r\n" && f.stage == .Passing
+        answers(mut f, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+        assert f.stage == .Last
+    }
+}
+
+test "every address is tried before the visitor gets a fault" {
+    provide { Gate.One } {
+        let f = Flow.new("", 80, false)
+        f.from_client.push_str(GET)
+        advance(mut f)
+        not_reached(mut f)
+        assert f.stage == .Connect && f.tried == 1
+        not_reached(mut f)
+        assert text(f.to_client).starts_with("HTTP/1.1 502 ") && f.stage == .Start && f.to_service.len() == 0
+        let g = started(GET)
+        g.service_ended = true
+        advance(mut g)
+        assert text(g.to_client).starts_with("HTTP/1.1 502 ")
+        let h = started(GET)
+        answers(mut h, "garbage\r\n\r\n")
+        assert text(h.to_client).starts_with("HTTP/1.1 502 ")
+    }
+}
+
+test "a full buffer stops the reading, not the program" {
+    provide { Gate.One } {
+        let f = started(GET)
+        answers(mut f, "HTTP/1.1 200 OK\r\n\r\n${std.text.repeat("a", 32768)}")
+        let first = f.to_client.len()
+        answers(mut f, "bbb")
+        assert f.to_client.len() == first && text(f.from_service) == "bbb"
+        f.to_client.clear()
+        advance(mut f)
+        assert text(f.to_client) == "3\r\nbbb\r\n"
+    }
+}
+
+test "a redirect keeps what the route does not change" {
+    provide { Gate.One } {
+        assert text(started("GET /old/a?b=c HTTP/1.1\r\nHost: r.example\r\n\r\n").to_client).contains("HTTP/1.1 302 Found\r\nLocation: https://r.example/new/a?b=c\r\n")
+        let r = started(GET).request ?? { assert false; return }
+        assert redirect_place(r, Redirect { port: .Some(8443) }, "/", 80, true) == "https://a.example:8443/x"
+        assert redirect_place(r, Redirect { host: "b.example" }, "/", 8080, false) == "http://b.example:8080/x"
+        assert redirect_place(r, Redirect { path: .Some("/") , prefix: true }, "/x", 80, false) == "http://a.example/"
+    }
+}
+
+test "an old visitor gets data without chunks" {
+    provide { Gate.One } {
+        let f = started("GET / HTTP/1.0\r\nHost: a.example\r\n\r\n")
+        answers(mut f, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n0\r\n\r\n")
+        assert text(f.to_client).ends_with("Connection: close\r\n\r\nab") && f.stage == .Last
+    }
+}

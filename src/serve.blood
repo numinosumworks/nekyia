@@ -1,0 +1,98 @@
+namespace nekyia
+
+/// What `nekyia serve` was asked to do.
+@derive(std.Eq)
+pub struct ServeOptions {
+    folders: Folders,
+    /// The addresses of this server at which it takes connections.
+    listen: Vec<str>,
+}
+
+@derive(std.Eq, Copy)
+pub struct WrongUse {}
+
+/// How long running requests may take after a stop signal.
+const GRACE_MS: u64 = 10_000
+
+/// Reads `[--data DIR] [--routes DIR] [--certificates DIR] [--listen ADDRESS]...`.
+pub fn serve_options(args: [str]) -> ServeOptions fails { WrongUse } {
+    let options = ServeOptions { folders: Folders { data: "/var/lib/nekyia", routes: "/etc/nekyia/routes", certificates: "/etc/nekyia/certificates" }, listen: [] }
+    let at: u64 = 0
+    while at < args.len() {
+        if at + 1 == args.len() || args[at + 1] == "" { fail WrongUse {} }
+        let value = args[at + 1].clone()
+        match args[at] {
+            "--data" => options.folders.data = value,
+            "--routes" => options.folders.routes = value,
+            "--certificates" => options.folders.certificates = value,
+            "--listen" => {
+                if (try std.sys.IpAddr.parse(value)).is_err() { fail WrongUse {} }
+                options.listen.push(value)
+            }
+            _ => fail WrongUse {},
+        }
+        at += 2
+    }
+    // This address also takes IPv4 connections.
+    if options.listen.is_empty() { options.listen.push("::") }
+    options
+}
+
+/// Makes the folders of Nekyia, so that only its own user can open them.
+priv fn make_folders(folders: Folders) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(folders.data)? {
+        std.sys.Fs.make_dir_all(std.path.parent(std.path.normalize(folders.data)) ?? ".")?
+        std.sys.Fs.create_dir_mode(folders.data, 0o700)?
+    }
+    for name in ["routes", "saved"] {
+        if !std.sys.Fs.exists("${folders.data}/$name")? { std.sys.Fs.create_dir_mode("${folders.data}/$name", 0o700)? }
+    }
+}
+
+/// Runs the gateway until the program is asked to stop. Returns the exit status and what to print.
+pub fn serve(options: ServeOptions) -> (u8, str) needs { Hub, Gate, Keeper, Log, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks } {
+    try {
+        make_folders(options.folders)?
+        // Before any other task starts, so that none of them is ended by the signal.
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer std.sys.Signals.close(move signals) ?? ()
+        Keeper.start()
+        log_event(Event { event: "start", about: options.listen[0].clone() })
+        let stopping = std.sync.WaitFlag.new()
+        let ended = std.sync.WaitFlag.new()
+        let failed = false
+        scope {
+            let all = std.tasks.scope_token()
+            let traffic = fork {
+                carry(options.listen, Patience {}, stopping, GRACE_MS) ?? log_event(Event { event: "traffic stopped", about: "network", code: "TRAFFIC_STOPPED" })
+                ended.notify_all()
+            }
+            let files = fork { watch_files() }
+            let services = fork { watch_services() }
+            defer {
+                all.cancel()
+                files.join_ok()
+                services.join_ok()
+            }
+            wait_for_stop(signals, ended)
+            failed = ended.is_set()
+            stopping.notify_all()
+            traffic.join_ok()
+        }
+        // Without traffic, the program is of no use. The system starts it again.
+        if failed { return (1, failure("TRAFFIC_STOPPED", "The network gave an error that Nekyia cannot handle", Step { action: "report", needs: "read" })) }
+        log_event(Event { event: "stop", about: options.listen[0].clone() })
+        (0, "{\"ok\":true}")
+    } catch {
+        std.sys.IoError { path, .. } => (2, failure("DATA_UNREADABLE", "Cannot read or change $path", Step { action: "check the data folder", needs: "owner" })),
+    }
+}
+
+/// Returns at the first stop signal, when `ended` is set, or when signals cannot be read any more.
+priv fn wait_for_stop(signals: std.sys.SignalWatcher, ended: std.sync.WaitFlag) needs { std.sys.Signals } {
+    while !ended.is_set() {
+        let got = try std.sys.Signals.wait(signals, .Some(500_000_000))
+        if got is .Ok(.None) { continue }
+        return
+    }
+}
