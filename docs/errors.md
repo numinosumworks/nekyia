@@ -21,6 +21,14 @@ Every answer that is not `ok` has a fixed code, a plain cause and what to do nex
 | `TOO_MANY_CALLS` | One user has too many programs that ask Nekyia at the same time | Try again in a few seconds |
 | `CLUSTER_NOT_SUITABLE` | Nekyia cannot use this cluster: there is no k3s on this server, or its Gateway API is missing or too old | Do what `next` says |
 | `TRAEFIK_STILL_ON` | k3s did not turn Traefik off, so ports 80 and 443 are still in use | Look at the state of k3s with the command in `next`, and then run `sudo nekyia connect` again |
+| `TRAEFIK_STILL_OFF` | k3s did not turn Traefik on again | Look at the state of k3s with the command in `next` |
+| `INSTALL_FAILED` | Nekyia could not be installed, and what was begun was removed again | Look at `cause`, and at the log with the command in `next` |
+| `NOT_INSTALLED` | Nekyia is not a service on this server | The owner installs it |
+| `RELEASE_INVALID` | The file is not a release for this server, is older, or was changed | Download it again. Never install a file that this code refuses |
+| `UPGRADE_FAILED` | The new version was not healthy, and the version before runs again | Use `report`, and stay on the version that works |
+| `NO_VERSION_BEFORE` | There is no earlier version to go back to | Nothing. An upgrade keeps the version before it |
+| `UNINSTALL_FAILED` | A part could not be removed | Repair what `cause` says, and run the command again |
+| `BACKUP_FAILED` | The backup could not be made or put back | Look at `cause`. After a failed `restore`, everything is as before |
 | `APPROVAL_NEEDED` | Only the owner can do this | Give the owner the exact command in `next`. An agent never runs it itself |
 | `CHANGES_PAUSED` | The emergency stop is on | The owner runs `sudo nekyia resume` |
 | `CHANGE_LIMIT_REACHED` | There were too many changes in the last hour | Wait until the time in `until`, or the owner runs `sudo nekyia limit NUMBER` |

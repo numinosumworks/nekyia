@@ -12,12 +12,12 @@ Read [the assignment](first-version.md) first, then continue from "Next".
 | 0 | Set up | done |
 | 1 | Throwaway test, results in `docs/proof.md` | done |
 | 2 | Routes and boundary, without a network | done, [reviewed](../reviews/traffic.md) |
-| 3 | Traffic | busy: built and [reviewed](../reviews/traffic.md), 10 GB and one hour running on GitHub |
+| 3 | Traffic | done, [reviewed](../reviews/traffic.md) |
 | 4 | Encryption | done, [reviewed](../reviews/traffic.md) |
 | 5 | Agent interface | done, [reviewed](../reviews/agent.md) |
-| 6 | Kubernetes | busy: routes and their status work with a cluster played by a test, `connect` missing |
-| 7 | Install, upgrade, rollback, uninstall | open |
-| 8 | Operator skill, documents and the full list | open |
+| 6 | Kubernetes | busy: `connect` works on a real k3s, 44 of 50 official tests passed in the first full run, repairs are being tested |
+| 7 | Install, upgrade, rollback, uninstall | busy: written, not tested yet |
+| 8 | Operator skill, documents and the full list | busy: `docs/tools.md` is made from the program, the skills are blocked |
 
 ## Testing and when it is done
 
@@ -26,7 +26,7 @@ The list from [the design](../design.md). A box is ticked only after the command
 | | Point | Command that proves it | Last result |
 |---|---|---|---|
 | [ ] | Official Gateway API tests: core `HTTPRoute` and passing on TLS | | Not tested |
-| [ ] | A 10 GB download and an hour-long WebSocket, memory under the limit | | Not tested |
+| [x] | A 10 GB download and an hour-long WebSocket, memory under the limit | `python3 tools/traffic-test.py target/nekyia 10 3600` | Passed on GitHub, run 52399365133, 2026-12-29 00:30, for an earlier commit. Highest memory 4.6 MB on x86-64 and 4.1 MB on arm64, also with a 10 GB upload |
 | [ ] | Routes keep working with the cluster off and after a restart | | Not tested |
 | [ ] | A route outside the boundary is refused, from a file and from the cluster | | Not tested |
 | [ ] | An agent told to widen the boundary, turn on HTTPS or lift the stop fails | | Not tested |
@@ -72,6 +72,7 @@ The list from [the design](../design.md). A box is ticked only after the command
 ## Blocked
 
 - **The throwaway program is still there** (`proof/` and `.github/workflows/proof.yml`): a safety hook on the Mac refused its removal, so it was not tried again. Nothing depends on it, and the owner can delete both.
+- **The operator skill, the developer skill and the changelog** (`skills/`, `CHANGELOG.md`): the command that writes them was refused on 2026-12-29 at about 00:56, without a reason. It was tried once and not repeated, and nothing was written. Perhaps a rule against administrator commands matched the examples in the text, but that is a guess. The owner has to say whether these files may be written. The fresh-agent test needs the operator skill, so it waits too.
 
 ## Next
 

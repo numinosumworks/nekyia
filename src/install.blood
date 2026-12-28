@@ -1,0 +1,474 @@
+namespace nekyia
+
+const PROGRAM: str = "/usr/local/bin/nekyia"
+/// The version before, for `rollback`.
+const SPARE: str = "/usr/local/lib/nekyia/previous"
+const UNIT: str = "/etc/systemd/system/nekyia.service"
+const DATA: str = "/var/lib/nekyia"
+const ROUTES: str = "/etc/nekyia/routes"
+/// What was there before the last upgrade or restore.
+const STATE_BEFORE: str = "/var/lib/nekyia-before"
+/// Changes to the server itself. The running Nekyia does not write here, so the two never meet.
+const SYSTEM_LOG: str = "system-changes.log"
+/// How long a new version has until it answers.
+const HEALTHY_NS: u64 = 30_000_000_000
+const SYSTEM_NS: u64 = 120_000_000_000
+
+const INSTALL: str = "install"
+const UPGRADE: str = "upgrade"
+const ROLLBACK: str = "rollback"
+const UNINSTALL: str = "uninstall"
+const BACKUP: str = "backup"
+const RESTORE: str = "restore"
+
+/// The service. It may open ports below 1024 and change its own folder, and nothing else.
+const SERVICE: str = """
+[Unit]
+Description=Nekyia, a gateway for homelabs
+Documentation=https://github.com/numinosumworks/nekyia
+After=network-online.target
+Wants=network-online.target
+# After three restarts within an hour, it stays off until somebody looks.
+StartLimitIntervalSec=3600
+StartLimitBurst=4
+
+[Service]
+User=nekyia
+Group=nekyia
+ExecStart=/usr/local/bin/nekyia serve
+Restart=always
+RestartSec=1
+TimeoutStopSec=60
+RuntimeDirectory=nekyia
+StateDirectory=nekyia
+StateDirectoryMode=0700
+LimitNOFILE=16384
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+/// Whether an administrator runs this program. The files below are protected by the system; this only
+/// gives a clear answer.
+fn is_administrator() -> bool needs { std.sys.Fs } {
+    for line in (std.sys.Fs.read_text("/proc/self/status") ?? "").lines() { if line.starts_with("Uid:") { return line.split("\t").get_cloned(2) == .Some("0") } }
+    false
+}
+
+fn run_system(program: str, args: Vec<str>) -> str needs { std.sys.Process } fails { Unfit } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.timeout_ns = SYSTEM_NS
+    try { std.sys.Process.run(cmd)?.stdout } catch {
+        std.sys.IoError { .. } => fail Unfit { why: "$program cannot be started, or did not finish" },
+        std.sys.Nonzero { .. } => fail Unfit { why: "$program ${args[0]} did not work" },
+    }
+}
+
+fn has_user() -> bool needs { std.sys.Process } { (run_system("getent", ["passwd", "nekyia"]) ?? "") != "" }
+
+fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// Puts a program in its place in one step, so that there is always a whole one.
+fn put_program(from: str, to: str) needs { std.sys.Process } fails { Unfit } {
+    let _ = run_system("install", ["-D", "-m", "0755", "-o", "root", "-g", "root", from.clone(), "$to.part"])?
+    let _ = run_system("mv", ["-f", "$to.part", to.clone()])?
+}
+
+fn write_unit(text: str) needs { std.sys.Process, std.sys.Fs } fails { Unfit } {
+    std.sys.Fs.write_durable(UNIT, std.bytes.of_str(text), .Stable) catch { std.sys.IoError { .. } => fail Unfit { why: "$UNIT cannot be written" } }
+    let _ = run_system("systemctl", ["daemon-reload"])?
+}
+
+/// Starts the service anew. Starts by the owner do not count as crashes.
+fn restart_service() needs { std.sys.Process } fails { Unfit } {
+    let _ = run_system("systemctl", ["reset-failed", "nekyia"]) ?? ""
+    let _ = run_system("systemctl", ["restart", "nekyia"])?
+}
+
+/// What the program at `path` says about itself.
+@derive(std.Json)
+struct ProgramInfo { ok: bool, name: str, version: str }
+
+fn version_of(path: str) -> str needs { std.sys.Process } fails { Unfit } {
+    let said = run_system(path, ["version"])?
+    let info = std.json.decode<ProgramInfo>(said) catch { std.json.Bad { .. } => fail Unfit { why: "The program does not say its version" } }
+    if info.name != "nekyia" { fail Unfit { why: "The program is not Nekyia" } }
+    info.version.clone()
+}
+
+fn current_status() -> Option<StatusReport> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let (code, answer) = ask_tool(DEFAULT_SOCKET, ToolCall { tool: "status" })
+    if code != 0 { return .None }
+    (try std.json.decode<StatusReport>(answer)).ok()
+}
+
+/// Why the service is not as it should be: it answers with this version, has every port open that was
+/// open before, and serves as many routes. `.None` when all is well.
+fn missing_in(now: Option<StatusReport>, version: str, before: Option<StatusReport>) -> Option<str> {
+    let .Some(s) = now else { return .Some("Version $version does not answer") }
+    if s.version != version { return .Some("Another version answers than $version") }
+    let .Some(b) = before else { return .None }
+    for p in b.ports { if p.open && !s.ports.any({ q => q.port == p.port && q.address == p.address && q.open }) { return .Some("Version $version does not open port ${p.port}") } }
+    if s.routes_served < b.routes_served { return .Some("Version $version serves ${s.routes_served} routes instead of ${b.routes_served}") }
+    .None
+}
+
+fn wait_healthy(version: str, before: Option<StatusReport>) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Unfit } {
+    let end = std.sys.Clock.now() + HEALTHY_NS
+    let why: str = ""
+    while std.sys.Clock.now() < end {
+        let .Some(missing) = missing_in(current_status(), version, before) else { return }
+        why = missing.clone()
+        std.sys.Clock.sleep(std.time.millis(300))
+    }
+    fail Unfit { why }
+}
+
+/// Copies what Nekyia knows, for the case that a change goes wrong.
+fn save_state() needs { std.sys.Process, std.sys.Fs } fails { Unfit } {
+    let _ = run_system("rm", ["-r", "-f", STATE_BEFORE])?
+    let _ = run_system("install", ["-d", "-m", "0700", STATE_BEFORE])?
+    let _ = run_system("cp", ["-a", DATA, "$STATE_BEFORE/data"])?
+    if exists(ROUTES) { let _ = run_system("cp", ["-a", ROUTES, "$STATE_BEFORE/routes"])? }
+}
+
+/// Puts the copy from before back. The service must not run.
+fn put_state_back() needs { std.sys.Process, std.sys.Fs } fails { Unfit } {
+    for (from, to) in [("$STATE_BEFORE/data", DATA), ("$STATE_BEFORE/routes", ROUTES)] {
+        if !exists(from) { continue }
+        let _ = run_system("rm", ["-r", "-f", to.clone()])?
+        let _ = run_system("cp", ["-a", from.clone(), to.clone()])?
+    }
+}
+
+/// Uses the program at `candidate` instead of the one now. When it is not healthy, everything is as before.
+fn change_program(candidate: str, version: str, before: Option<StatusReport>) needs { std.sys.Process, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Unfit } {
+    let unit = run_system(candidate, ["unit"])?
+    let unit_before = std.sys.Fs.read_text(UNIT) ?? SERVICE
+    let old = "$SPARE.old"
+    put_program(PROGRAM, old)?
+    save_state()?
+    try {
+        put_program(candidate, PROGRAM)?
+        write_unit(unit)?
+        restart_service()?
+        wait_healthy(version, before)?
+    } catch { Unfit { why, .. } => {
+        let _ = run_system("systemctl", ["stop", "nekyia"]) ?? ""
+        put_program(old, PROGRAM)?
+        write_unit(unit_before)?
+        put_state_back()?
+        restart_service()?
+        wait_healthy(version_of(PROGRAM)?, before) catch { Unfit { why: also, .. } => fail Unfit { why: "$why. The version before was put back, but is not well either: $also" } }
+        fail Unfit { why: "$why. The version before runs again, with everything it knew" }
+    } }
+    let _ = run_system("mv", ["-f", old, SPARE])?
+}
+
+/// Who started `sudo`, for the log. The rights never depend on this.
+fn log_system(effects: Effects, result: str) needs { std.sys.Fs, std.sys.Clock } {
+    let line = Change { time: std.time.format_rfc3339(std.sys.Clock.wall()), user: "root", via: "command", action: effects.action.clone(), target: effects.target.clone(), lines: if result == "" { effects.lines.clone() } else { [] }, result: result.clone() }
+    add_line(DATA, SYSTEM_LOG, std.json.encode(line), .Flushed) ?? ()
+}
+
+/// The preview, when `confirm` is not the value for exactly these effects.
+fn unless_confirmed(effects: Effects, warnings: Vec<str>, command: str, confirm: str) -> Option<str> {
+    let expected = sha256_hex(std.json.encode(effects))[..16].clone()
+    if confirm == expected { return .None }
+    let is_old = confirm != ""
+    .Some(std.json.encode(ChangeAnswer { v: 1, ok: !is_old, code: if is_old { "PREVIEW_OUTDATED" } else { "" }, cause: if is_old { "The effects are not those of the preview that was confirmed, so nothing was changed" } else { "" }, effects: .Some(effects.clone()), confirm: expected, warnings: warnings.clone(), next: [Step { action: "$command --confirm $expected", needs: "owner" }] }))
+}
+
+fn done_answer(effects: Effects, warnings: Vec<str>) -> str { std.json.encode(ChangeAnswer { v: 1, ok: true, changed: true, effects: .Some(effects.clone()), warnings: warnings.clone() }) }
+
+fn stopped(code: str, cause: str, action: str) -> Refused { Refused { code: code.clone(), cause: cause.clone(), next: [Step { action: action.clone(), needs: "owner" }] } }
+
+/// Logs the change, makes it, and logs how it ended.
+fn with_log(effects: Effects, code: str, action: str, work: || -> Result<(), Unfit>) needs { std.sys.Fs, std.sys.Clock } fails { Refused } {
+    log_system(effects, "")
+    if work() is .Err(e) {
+        log_system(effects, "failed: ${e.why}")
+        fail stopped(code, e.why, action)
+    }
+    log_system(effects, "done")
+}
+
+const LOOK_AT_LOG: str = "sudo journalctl --unit=nekyia --lines=50"
+
+/// `sudo nekyia install`, which `install.sh` runs after it checked the release.
+fn install_service() -> str needs { std.sys.Process, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Refused } {
+    if exists(UNIT) && exists(PROGRAM) {
+        let there = version_of(PROGRAM) ?? "unknown"
+        return std.json.encode(ChangeAnswer { v: 1, ok: true, warnings: if there == VERSION { [] } else { ["Version $there is installed already. Change it with sudo nekyia upgrade --file PATH"] } })
+    }
+    if !exists("/run/systemd/system") { fail stopped("INSTALL_FAILED", "This server does not use systemd", "install Nekyia on Debian or Ubuntu") }
+    for port in [80u16, 443] {
+        let user = program_at(port)
+        if user != "" { fail stopped("PORT_IN_USE", "Another program uses port $port$user. Nothing was changed", "stop that program, and install again") }
+    }
+    let effects = Effects { action: INSTALL, target: VERSION, lines: ["Installed Nekyia $VERSION as the service nekyia. It opens no port until a name is allowed"] }
+    try {
+        if !has_user() { let _ = run_system("useradd", ["--system", "--user-group", "--home-dir", DATA, "--no-create-home", "--shell", "/usr/sbin/nologin", "nekyia"])? }
+        let _ = run_system("install", ["-d", "-m", "0700", "-o", "nekyia", "-g", "nekyia", DATA])?
+        let _ = run_system("install", ["-d", "-m", "0755", "/etc/nekyia", ROUTES])?
+        let _ = run_system("install", ["-d", "-m", "0750", "-g", "nekyia", "/etc/nekyia/certificates"])?
+        put_program(std.sys.Process.self_path()?, PROGRAM)?
+        write_unit(SERVICE)?
+        log_system(effects, "")
+        let _ = run_system("systemctl", ["enable", "nekyia"])?
+        restart_service()?
+        wait_healthy(VERSION, .None)?
+    } catch {
+        Unfit { why, .. } => {
+            remove_service() ?? ()
+            fail stopped("INSTALL_FAILED", "$why. The service was removed again", LOOK_AT_LOG)
+        }
+        std.sys.IoError { .. } => fail stopped("INSTALL_FAILED", "The program cannot find itself", "install again"),
+    }
+    log_system(effects, "done")
+    let warnings: Vec<str> = ["An agent must run as a user who cannot use sudo without a password. Let it use Nekyia with: sudo usermod --append --groups nekyia USER"]
+    // Traefik takes the traffic before it reaches a program, so its ports look free.
+    if exists(K3S_ACCESS) { warnings.push("This server runs k3s. If its Traefik is on, no traffic reaches Nekyia until sudo nekyia connect turns it off") }
+    std.json.encode(ChangeAnswer { v: 1, ok: true, changed: true, effects: .Some(effects), warnings, next: [Step { action: "sudo nekyia allow '*.home.example'", needs: "owner" }] })
+}
+
+fn remove_service() needs { std.sys.Process, std.sys.Fs } fails { Unfit } {
+    if exists(UNIT) {
+        let _ = run_system("systemctl", ["disable", "--now", "nekyia"])?
+        let _ = run_system("rm", ["-f", UNIT])?
+        let _ = run_system("systemctl", ["daemon-reload"])?
+        let _ = run_system("systemctl", ["reset-failed", "nekyia"]) ?? ""
+    }
+    let _ = run_system("rm", ["-f", PROGRAM])?
+    let _ = run_system("rm", ["-r", "-f", "/usr/local/lib/nekyia", STATE_BEFORE])?
+}
+
+/// The program that this server needs, as releases name it.
+fn processor() -> str needs { std.sys.Process } { if (run_system("uname", ["-m"]) ?? "").trim() == "aarch64" { "arm64" } else { "x86_64" } }
+
+fn not_while_paused() needs { std.sys.Fs } fails { Refused } {
+    if read_pause(DATA).is_some() { fail Refused { code: "CHANGES_PAUSED", cause: PAUSED_CAUSE, next: [ask_to_lift()] } }
+}
+
+fn must_be_installed() needs { std.sys.Fs } fails { Refused } {
+    if !exists(PROGRAM) || !exists(UNIT) { fail stopped("NOT_INSTALLED", "Nekyia is not installed as a service here", "run install.sh of the release") }
+}
+
+fn upgrade_program(file: str, confirm: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Refused } {
+    must_be_installed()?
+    not_while_paused()?
+    let invalid = "download the release again from the page of Nekyia"
+    let release = try {
+        if std.sys.Fs.stat(file)?.len > MAX_RELEASE { fail Unfit { why: "The file is too large for a release" } }
+        read_release(std.sys.Fs.read(file)?, RELEASE_KEY)?
+    } catch {
+        Unfit { why, .. } => fail stopped("RELEASE_INVALID", why, invalid),
+        std.sys.IoError { .. } => fail stopped("RELEASE_INVALID", "The file cannot be read", invalid),
+    }
+    let own = version_of(PROGRAM) catch { Unfit { .. } => "0.0.0" }
+    if release.processor != processor() { fail stopped("RELEASE_INVALID", "This release is for the processor ${release.processor}", invalid) }
+    if release.version == own { return std.json.encode(ChangeAnswer { v: 1, ok: true }) }
+    if is_older(release.version, own) { fail stopped("RELEASE_INVALID", "Version ${release.version} is older than $own, which runs now", "sudo nekyia rollback") }
+    let effects = Effects { action: UPGRADE, target: release.version.clone(), lines: ["Changes Nekyia from version $own to ${release.version}", "Open connections get ${GRACE_MS / 1000} seconds to finish. Long streams are cut and must connect again", "If the new version is not healthy, version $own comes back by itself"] }
+    if unless_confirmed(effects, [], "upgrade --file ${shell_word(file)}", confirm) is .Some(preview) { return preview }
+    let before = current_status()
+    with_log(effects, "UPGRADE_FAILED", LOOK_AT_LOG) { =>
+        try {
+            let candidate = "$SPARE.new"
+            let _ = run_system("install", ["-d", "-m", "0755", "/usr/local/lib/nekyia"])?
+            std.sys.Fs.write_durable(candidate, release.program, .Stable) catch { std.sys.IoError { .. } => fail Unfit { why: "The new version cannot be written to the disk" } }
+            defer std.sys.Fs.remove(candidate) ?? ()
+            let _ = run_system("chmod", ["0755", candidate.clone()])?
+            // A program for another processor fails here, before anything changes.
+            if version_of(candidate)? != release.version { fail Unfit { why: "The new program says another version than the release. Nothing was changed" } }
+            change_program(candidate, release.version, before)?
+        }
+    }?
+    done_answer(effects, [])
+}
+
+fn rollback_program(confirm: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Refused } {
+    must_be_installed()?
+    not_while_paused()?
+    if !exists(SPARE) { fail stopped("NO_VERSION_BEFORE", "There is no version before this one on the server", "sudo nekyia status") }
+    let target = version_of(SPARE) catch { Unfit { why, .. } => fail stopped("NO_VERSION_BEFORE", why, "sudo nekyia status") }
+    let own = version_of(PROGRAM) catch { Unfit { .. } => "that does not start" }
+    let effects = Effects { action: ROLLBACK, target: target.clone(), lines: ["Changes Nekyia from version $own back to $target", "Names and routes stay as they are now", "Open connections get ${GRACE_MS / 1000} seconds to finish. Long streams are cut and must connect again"] }
+    if unless_confirmed(effects, [], ROLLBACK, confirm) is .Some(preview) { return preview }
+    let before = current_status()
+    with_log(effects, "UPGRADE_FAILED", LOOK_AT_LOG) { => try {
+        let candidate = "$SPARE.new"
+        put_program(SPARE, candidate)?
+        defer std.sys.Fs.remove(candidate) ?? ()
+        change_program(candidate, target, before)?
+    } }?
+    done_answer(effects, [])
+}
+
+/// Removes the account of Nekyia from the cluster. The routes of others stay.
+fn forget_cluster() needs { std.sys.Process } fails { Refused } {
+    let _ = kubectl(["delete", "--ignore-not-found", "--wait=false", "clusterrolebinding/nekyia", "clusterrole/nekyia", "gatewayclass.gateway.networking.k8s.io/nekyia", "namespace/$ACCOUNT_SPACE"])?
+}
+
+fn turn_traefik_on() needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Refused } {
+    std.sys.Fs.remove(TRAEFIK_OFF) catch { std.sys.IoError { .. } => fail cannot_change(TRAEFIK_OFF) }
+    restart_k3s()?
+    let end = std.sys.Clock.now() + RESTART_NS
+    while std.sys.Clock.now() < end {
+        if has_traefik() ?? false { return }
+        std.sys.Clock.sleep(std.time.millis(2000))
+    }
+    fail Refused { code: "TRAEFIK_STILL_OFF", cause: "k3s was started again, but did not bring Traefik back", next: [Step { action: "sudo k3s kubectl get helmcharts --all-namespaces", needs: "owner" }] }
+}
+
+fn uninstall_service(with_data: bool, confirm: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Refused } {
+    let has_cluster = read_access(DATA).is_some()
+    let traefik = exists(TRAEFIK_OFF)
+    let has_service = exists(UNIT) || exists(PROGRAM)
+    let has_data = with_data && (exists(DATA) || exists("/etc/nekyia"))
+    let effects = Effects { action: UNINSTALL, target: "nekyia", lines: [] }
+    if has_service { effects.lines.push("Stops Nekyia and removes its program and its service. No route is served any more") }
+    if has_cluster { effects.lines.push("Removes the account nekyia and the GatewayClass nekyia from the cluster. Gateways and routes stay") }
+    if traefik { effects.lines.push("Turns Traefik on again: removes $TRAEFIK_OFF and restarts k3s") }
+    if has_data { effects.lines.push("Deletes $DATA and /etc/nekyia, with all routes, allowed names, certificates and logs. This cannot be undone") } else if has_service { effects.lines.push("Keeps $DATA and /etc/nekyia") }
+    if effects.lines.is_empty() { return std.json.encode(ChangeAnswer { v: 1, ok: true }) }
+    if unless_confirmed(effects, [], if with_data { "uninstall --with-data" } else { UNINSTALL }, confirm) is .Some(preview) { return preview }
+    let warnings: Vec<str> = []
+    with_log(effects, "UNINSTALL_FAILED", "sudo nekyia uninstall") { => try {
+        if has_cluster {
+            forget_cluster() catch { Refused { cause, .. } => warnings.push("$cause, so its account nekyia is still in the cluster") }
+            let _ = run_system("rm", ["-f", "$DATA/$CLUSTER_FILE", "$DATA/saved/cluster.json"])?
+        }
+        // Stopped before Traefik starts, so that the ports are free.
+        if exists(UNIT) { let _ = run_system("systemctl", ["stop", "nekyia"])? }
+        if traefik { turn_traefik_on() catch { Refused { cause, .. } => fail Unfit { why: cause.clone() } } }
+        remove_service()?
+        if has_data {
+            let _ = run_system("rm", ["-r", "-f", DATA, "/etc/nekyia"])?
+            if has_user() { let _ = run_system("userdel", ["nekyia"])? }
+        }
+    } }?
+    done_answer(effects, warnings)
+}
+
+/// What a backup says about itself.
+@derive(std.Json)
+struct BackupInfo { v: u64, version: str, time: str }
+
+const BACKUP_FILE: str = "nekyia-backup.json"
+
+fn backup_state(folder: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Refused } {
+    if !exists(DATA) { fail stopped("NOT_INSTALLED", "There is no data of Nekyia here", "sudo nekyia backup FOLDER") }
+    let time = std.time.format_rfc3339(std.sys.Clock.wall())
+    let place = "${std.path.normalize(folder)}/nekyia-backup-${time.replace(":", "-")[0..19]}Z"
+    let effects = Effects { action: BACKUP, target: place.clone(), lines: ["Saved names, routes, earlier changes and logs in $place"] }
+    try {
+        if !exists(folder) { fail Unfit { why: "The folder $folder does not exist" } }
+        if exists(place) { fail Unfit { why: "$place exists already" } }
+        let _ = run_system("install", ["-d", "-m", "0700", place.clone()])?
+        let _ = run_system("cp", ["-a", DATA, "$place/data"])?
+        // Another machine makes its own.
+        let _ = run_system("rm", ["-r", "-f", "$place/data/$CLUSTER_FILE", "$place/data/saved", "$place/data/data"])?
+        if exists(ROUTES) { let _ = run_system("cp", ["-a", ROUTES, "$place/routes"])? }
+        std.sys.write_text("$place/$BACKUP_FILE", std.json.encode(BackupInfo { v: 1, version: VERSION, time })) catch { std.sys.IoError { .. } => fail Unfit { why: "The backup cannot be written" } }
+    } catch { Unfit { why, .. } => fail stopped("BACKUP_FAILED", why, "sudo nekyia backup FOLDER") }
+    done_answer(effects, ["Certificates, their keys and the access to the cluster are not in it, because they are secret. Copy /etc/nekyia/certificates yourself, and run sudo nekyia connect after a restore on another server"])
+}
+
+fn restore_state(place: str, confirm: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Refused } {
+    must_be_installed()?
+    not_while_paused()?
+    let info = try { std.json.decode<BackupInfo>(std.sys.Fs.read_text("$place/$BACKUP_FILE")?)? } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => fail stopped("BACKUP_FAILED", "$place is not a backup of Nekyia", "sudo nekyia backup FOLDER") }
+    if info.v != 1 || is_older(VERSION, info.version) { fail stopped("BACKUP_FAILED", "The backup was made by the newer version ${quoted(info.version)}", "upgrade Nekyia first") }
+    let effects = Effects { action: RESTORE, target: place.clone(), lines: ["Replaces all allowed names, routes and earlier changes with those of ${quoted(info.time)}", "Open connections get ${GRACE_MS / 1000} seconds to finish", "If Nekyia is not healthy with them, those of now come back"] }
+    if unless_confirmed(effects, [], "restore ${shell_word(place)}", confirm) is .Some(preview) { return preview }
+    with_log(effects, "BACKUP_FAILED", LOOK_AT_LOG) { => try {
+        save_state()?
+        let _ = run_system("systemctl", ["stop", "nekyia"])?
+        try {
+            let _ = run_system("rm", ["-r", "-f", DATA, ROUTES])?
+            let _ = run_system("cp", ["-a", "$place/data", DATA])?
+            if exists("$place/routes") { let _ = run_system("cp", ["-a", "$place/routes", ROUTES])? } else { let _ = run_system("install", ["-d", "-m", "0755", ROUTES])? }
+            // The cluster of this server is still the same.
+            if exists("$STATE_BEFORE/data/$CLUSTER_FILE") { let _ = run_system("cp", ["-a", "$STATE_BEFORE/data/$CLUSTER_FILE", DATA])? }
+            // The number of the user can be another one than on the server of the backup.
+            let _ = run_system("chown", ["-R", "nekyia:nekyia", DATA])?
+            let _ = run_system("chown", ["-R", "root:root", ROUTES])?
+            restart_service()?
+            wait_healthy(VERSION, .None)?
+        } catch { Unfit { why, .. } => {
+            let _ = run_system("systemctl", ["stop", "nekyia"]) ?? ""
+            put_state_back()?
+            restart_service()?
+            fail Unfit { why: "$why. What was there before is back" }
+        } }
+    } }?
+    done_answer(effects, [])
+}
+
+fn system_usage(name: str) -> Option<str> {
+    match name {
+        "install" => .Some("sudo nekyia install"),
+        "upgrade" => .Some("sudo nekyia upgrade --file PATH [--confirm VALUE]"),
+        "rollback" => .Some("sudo nekyia rollback [--confirm VALUE]"),
+        "uninstall" => .Some("sudo nekyia uninstall [--with-data] [--confirm VALUE]"),
+        "backup" => .Some("sudo nekyia backup FOLDER"),
+        "restore" => .Some("sudo nekyia restore FOLDER [--confirm VALUE]"),
+        _ => .None,
+    }
+}
+
+/// The words of a command, ready to be passed on.
+fn words_of(args: [str]) -> str {
+    let text: str = ""
+    for a in args { text.push(" ${shell_word(a)}") }
+    text
+}
+
+/// Runs a command that changes the server itself. It needs an administrator, and no running Nekyia.
+fn run_on_system(name: str, args: [str]) -> (u8, str) needs { std.sys.Process, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let usage = system_usage(name) ?? ""
+    try {
+        let options = tool_options(args)?
+        let w = read_words(options.rest, ["--confirm", "--file"], ["--with-data"])?
+        let confirm = w.values.lookup("--confirm") ?? ""
+        let file = w.values.lookup("--file") ?? ""
+        let first = w.plain.get_cloned(0) ?? ""
+        let takes_folder = name == BACKUP || name == RESTORE
+        if w.plain.len() != (if takes_folder { 1u64 } else { 0 }) || (file != "") != (name == UPGRADE) || (!w.marks.is_empty() && name != UNINSTALL) { fail WrongUse {} }
+        let answer = try {
+            if !is_administrator() { fail Refused { code: "APPROVAL_NEEDED", cause: "Only the owner can do this, as an administrator of the server", next: [Step { action: "sudo nekyia $name${words_of(args)}", needs: "owner" }] } }
+            match name {
+                "install" => install_service()?,
+                "upgrade" => upgrade_program(file, confirm)?,
+                "rollback" => rollback_program(confirm)?,
+                "uninstall" => uninstall_service(!w.marks.is_empty(), confirm)?,
+                "backup" => backup_state(first)?,
+                _ => restore_state(first, confirm)?,
+            }
+        } catch { Refused { code, cause, until, next } => refused(Refused { code, cause, until, next }) }
+        let is_ok = (std.json.decode<AnyAnswer>(answer) ?? AnyAnswer { ok: false }).ok
+        (if is_ok { 0 } else { 2 }, if options.json || !is_ok { answer } else { answer_text(name, answer, DEFAULT_SOCKET) ?? answer })
+    } catch { WrongUse { .. } => (2, failure("WRONG_USE", "Use: $usage [--json]", Step { action: "sudo nekyia $name", needs: "owner" })) }
+}

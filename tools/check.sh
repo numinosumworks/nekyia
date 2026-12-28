@@ -11,3 +11,4 @@ blood lint
 blood test
 blood build nekyia.main -o target/nekyia
 tools/check-errors.sh
+python3 tools/make-docs.py target/nekyia --check

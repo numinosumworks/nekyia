@@ -229,11 +229,7 @@ fn connect_cluster(socket: str, confirm: str) -> str needs { std.sys.Process, st
     let effects = Effects { action: CONNECT, target: server.clone(), lines: connect_lines(is_connected, traefik)? }
     let warnings = port_warnings()?
     if effects.lines.is_empty() { return std.json.encode(ChangeAnswer { v: 1, ok: true, warnings }) }
-    let expected = sha256_hex(std.json.encode(effects))[..16].clone()
-    if confirm != expected {
-        let is_old = confirm != ""
-        return std.json.encode(ChangeAnswer { v: 1, ok: !is_old, code: if is_old { "PREVIEW_OUTDATED" } else { "" }, cause: if is_old { "The effects are not those of the preview that was confirmed, so nothing was changed" } else { "" }, effects: .Some(effects), confirm: expected, warnings, next: [Step { action: "connect --confirm $expected", needs: "owner" }] })
-    }
+    if unless_confirmed(effects, warnings, CONNECT, confirm) is .Some(preview) { return preview }
     if !is_connected {
         let access = std.json.encode(make_account(server)?)
         let (_, preview) = ask_tool(socket, ToolCall { tool: CONNECT, args: access.clone() })
@@ -244,8 +240,15 @@ fn connect_cluster(socket: str, confirm: str) -> str needs { std.sys.Process, st
             if result != 0 { return done }
         }
     }
-    if traefik { turn_traefik_off()? }
-    std.json.encode(ChangeAnswer { v: 1, ok: true, changed: true, effects: .Some(effects), warnings })
+    if traefik {
+        log_system(effects, "")
+        turn_traefik_off() catch { Refused { code, cause, until, next } => {
+            log_system(effects, "failed: $cause")
+            fail Refused { code, cause, until, next }
+        } }
+        log_system(effects, "done")
+    }
+    done_answer(effects, warnings)
 }
 
 fn run_connect(options: ToolOptions) -> (u8, str) needs { std.sys.Process, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WrongUse } {
