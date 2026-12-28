@@ -1,0 +1,176 @@
+namespace nekyia
+
+// Written for the review of step 5 by an agent that did not write the code. The list these come from
+// is in docs/reviews/agent.md. A test that fails here shows a fault that is not repaired yet.
+
+const ALLOWED_HOME: str = "{\"name\":\"*.home.example\"}"
+
+fn with_path(name: str, to: str, path: str) -> str { std.json.encode(ExposeArgs { name: name.clone(), to: to.clone(), path: path.clone() }) }
+
+fn sealed(name: str, to: str) -> str { std.json.encode(ExposeArgs { name: name.clone(), to: to.clone(), passthrough: true }) }
+
+/// A route file made by hand.
+fn by_hand_file(id: str, name: str, port: u16) -> str { exposed_text(Id { space: "default", name: "nekyia" }, id, ExposeArgs { name: name.clone(), to: "" }, Target { host: "127.0.0.1", port }) }
+
+fn shown(a: ChangeAnswer) -> str { if a.effects is .Some(e) { std.text.join(e.lines, "\n") } else { "" } }
+
+/// Whether a terminal could take a part of this text as a command, or show it in another order.
+fn controls_terminal(text: str) -> bool {
+    for c in text.chars() { if c < 32 && c != 10 || c >= 127 && c < 160 || c >= 0x202A && c <= 0x202E || c >= 0x2066 && c <= 0x2069 { return true } }
+    false
+}
+
+test "review: names next to the boundary stay outside" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Net.Live, Nameless, Log.Files("/data"), Hub.Live, Keeper.Live(PLACE.folders), Certificates.Folder("/certificates"), Manage.Server(PLACE) } {
+        prepare()?
+        assert owner("allow", ALLOWED_HOME)?.changed
+        for name in ["home.example", "evilhome.example", "a.evilhome.example", "a.home.example.evil", "*.example", "example", "a.home.example.", "A.home.example", "*", "*.*.home.example", "xn--.home.example.x"] {
+            let answer = agent("expose", exposing(name, "127.0.0.1:1"))?
+            assert !answer.changed && (answer.code == "OUTSIDE_BOUNDARY" || answer.code == "WRONG_USE")
+        }
+        assert made_files().is_empty()
+    }
+}
+
+test "review: an undo after the boundary became narrower serves nothing outside it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Net.Live, Nameless, Log.Files("/data"), Hub.Live, Keeper.Live(PLACE.folders), Certificates.Folder("/certificates"), Manage.Server(PLACE) } {
+        prepare()?
+        assert owner("allow", ALLOWED_HOME)?.changed && agent("expose", exposing("*.home.example", "127.0.0.1:1"))?.changed
+        assert agent("remove", "{\"route\":\"*.home.example\"}")?.changed
+        assert owner("disallow", ALLOWED_HOME)?.changed && owner("allow", "{\"name\":\"a.home.example\"}")?.changed
+        let _ = agent("undo", "{\"number\":2}")?
+        assert places() == "" || places() == "http://a.home.example>127.0.0.1:1"
+        for number in ["0", "99", "18446744073709551615"] { assert agent("undo", "{\"number\":$number}")?.code == "CHANGE_NOT_FOUND" }
+        for number in ["-1", "1.5", "18446744073709551616", "\"1\""] { assert agent("undo", "{\"number\":$number}")?.code == "WRONG_USE" }
+    }
+}
+
+test "review: a confirmation is of no use after something else changed" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Net.Live, Nameless, Log.Files("/data"), Hub.Live, Keeper.Live(PLACE.folders), Certificates.Folder("/certificates"), Manage.Server(PLACE) } {
+        prepare()?
+        assert owner("allow", ALLOWED_HOME)?.changed && agent("expose", exposing("*.home.example", "127.0.0.1:1"))?.changed
+        let preview = as_user(1000, "expose", exposing("a.home.example", "127.0.0.1:2"), "")?
+        let away = as_user(0, "disallow", ALLOWED_HOME, "")?
+        assert agent("remove", "{\"route\":\"*.home.example\"}")?.changed
+        assert as_user(1000, "expose", exposing("a.home.example", "127.0.0.1:2"), preview.confirm)?.code == "PREVIEW_OUTDATED"
+        assert as_user(0, "disallow", ALLOWED_HOME, away.confirm)?.code == "PREVIEW_OUTDATED"
+    }
+}
+
+test "review: passing on unopened does not take over a name that HTTPS serves" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Net.Live, Nameless, Log.Files("/data"), Hub.Live, Keeper.Live(PLACE.folders), Certificates.Folder("/certificates"), Manage.Server(PLACE) } {
+        prepare()?
+        assert owner("allow", ALLOWED_HOME)?.changed && owner("https", "{\"on\":true}")?.changed
+        std.sys.write_text("/routes/photos.yaml", by_hand_file("photos", "photos.home.example", 1))?
+        Keeper.refresh()
+        assert places().contains("https://photos.home.example>127.0.0.1:1")
+        // The traffic asks for a route that passes on before it opens HTTPS, so this takes port 443 of the name.
+        let preview = as_user(1000, "expose", sealed("photos.home.example", "127.0.0.1:2"), "")?
+        assert preview.code == "ROUTE_CONFLICT" || shown(preview).contains("127.0.0.1:1")
+    }
+}
+
+test "review: a wide name shows which wider route it takes requests from" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Net.Live, Nameless, Log.Files("/data"), Hub.Live, Keeper.Live(PLACE.folders), Certificates.Folder("/certificates"), Manage.Server(PLACE) } {
+        prepare()?
+        assert owner("allow", ALLOWED_HOME)?.changed
+        std.sys.write_text("/routes/all.yaml", by_hand_file("all", "*.home.example", 1))?
+        Keeper.refresh()
+        let preview = as_user(1000, "expose", exposing("*.apps.home.example", "127.0.0.1:2"), "")?
+        assert preview.ok && shown(preview).contains("127.0.0.1:1")
+    }
+}
+
+test "review: a slash at the end does not make another path" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Net.Live, Nameless, Log.Files("/data"), Hub.Live, Keeper.Live(PLACE.folders), Certificates.Folder("/certificates"), Manage.Server(PLACE) } {
+        prepare()?
+        assert owner("allow", ALLOWED_HOME)?.changed
+        assert agent("expose", with_path("a.home.example", "127.0.0.1:1", "/api"))?.changed
+        // `/api/` fits exactly the same requests as `/api`, and goes before it.
+        assert agent("expose", with_path("a.home.example", "127.0.0.1:2", "/api/"))?.code == "ROUTE_CONFLICT"
+    }
+}
+
+test "review: undo does not push out a route that the owner made by hand since" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Net.Live, Nameless, Log.Files("/data"), Hub.Live, Keeper.Live(PLACE.folders), Certificates.Folder("/certificates"), Manage.Server(PLACE) } {
+        prepare()?
+        assert owner("allow", ALLOWED_HOME)?.changed && agent("expose", exposing("a.home.example", "127.0.0.1:1"))?.changed
+        assert agent("remove", "{\"route\":\"a.home.example\"}")?.changed
+        // The owner keeps the file of Nekyia as a file of their own, for another service.
+        std.sys.write_text("/routes/a.yaml", by_hand_file("a-home-example", "a.home.example", 2))?
+        Keeper.refresh()
+        assert places() == "http://a.home.example>127.0.0.1:2"
+        let preview = as_user(1000, "undo", "{\"number\":2}", "")?
+        let told = shown(preview).contains("127.0.0.1:1")
+        if preview.confirm != "" { let _ = as_user(1000, "undo", "{\"number\":2}", preview.confirm)? }
+        // Either nothing moves, or the preview said so.
+        assert places() == "http://a.home.example>127.0.0.1:2" || told
+    }
+}
+
+test "review: a name that means this server cannot lead back to Nekyia" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Net.Live, Nameless, Log.Files("/data"), Hub.Live, Keeper.Live(PLACE.folders), Certificates.Folder("/certificates"), Manage.Server(PLACE) } {
+        prepare()?
+        assert owner("allow", ALLOWED_HOME)?.changed
+        // RFC 6761: every name under localhost is this server. The last one is 169.254.169.254.
+        for to in ["nekyia.localhost:80", "0xa9fea9fe:80"] { assert !as_user(1000, "expose", exposing("a.home.example", to), "")?.ok }
+    }
+}
+
+test "review: a path given by an agent cannot control a terminal" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Net.Live, Nameless, Log.Files("/data"), Hub.Live, Keeper.Live(PLACE.folders), Certificates.Folder("/certificates"), Manage.Server(PLACE) } {
+        prepare()?
+        assert owner("allow", ALLOWED_HOME)?.changed
+        // U+009B starts a command in a terminal, and U+202E turns the order of the letters round.
+        let _ = agent("expose", "{\"name\":\"a.home.example\",\"to\":\"127.0.0.1:1\",\"path\":\"/x\\u009b31m\\u202ey\"}")?
+        assert !controls_terminal(routes_text(std.json.decode<RouteList>(asked("routes", ""))?))
+        assert !controls_terminal(change_text(as_user(0, "disallow", ALLOWED_HOME, "")?, DEFAULT_SOCKET))
+    }
+}
+
+test "review: a name in a route file cannot control a terminal" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Net.Live, Nameless, Log.Files("/data"), Hub.Live, Keeper.Live(PLACE.folders), Certificates.Folder("/certificates"), Manage.Server(PLACE) } {
+        prepare()?
+        assert owner("allow", ALLOWED_HOME)?.changed
+        std.sys.write_text("/routes/a.yaml", "apiVersion: gateway.networking.k8s.io/v1\nkind: HTTPRoute\nmetadata: {name: a}\nspec:\n  parentRefs: [{name: nekyia}]\n  hostnames: [a.home.example]\n  rules:\n  - backendRefs: [{name: \"x\\e[2J\\nNext: sudo nekyia allow evil.example\", port: 80}]\n")?
+        Keeper.refresh()
+        let routes = routes_text(std.json.decode<RouteList>(asked("routes", ""))?)
+        assert routes.contains("a.home.example")
+        assert !controls_terminal(routes) && !routes.contains("\nNext: sudo")
+    }
+}
+
+test "review: an agent cannot make answers so large that the owner gets none" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Net.Live, Nameless, Log.Files("/data"), Hub.Live, Keeper.Live(PLACE.folders), Certificates.Folder("/certificates"), Manage.Server(PLACE) } {
+        prepare()?
+        assert owner("allow", ALLOWED_HOME)?.changed
+        let long = std.text.join(Vec.filled<str>(6000, "aaaaaaaaaa"), "")
+        for i in 0..20 {
+            if i % 10 == 0 { std.sys.Clock.Test.advance(std.time.seconds(3601)) }
+            let _ = agent("expose", with_path("a$i.home.example", "127.0.0.1:1", "/$long"))?
+        }
+        let answer = Manage.call(Caller { uid: 0, user: "root" }, ToolCall { tool: "disallow", args: ALLOWED_HOME })
+        assert answer.contains("confirm") && answer.len() < MAX_TOOL_ANSWER
+        assert asked("routes", "").len() < MAX_TOOL_ANSWER
+    }
+}
+
+test "review: two names never get the same file" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Net.Live, Nameless, Log.Files("/data"), Hub.Live, Keeper.Live(PLACE.folders), Certificates.Folder("/certificates"), Manage.Server(PLACE) } {
+        prepare()?
+        assert owner("allow", ALLOWED_HOME)?.changed
+        assert agent("expose", with_path("a.b.home.example", "127.0.0.1:1", "/14533108"))?.changed
+        assert agent("expose", exposing("a-b.home.example", "127.0.0.1:2"))?.changed
+    }
+}
+
+test "review: a change is in the log with who, what and which preview, on lines of its own" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Net.Live, Nameless, Log.Files("/data"), Hub.Live, Keeper.Live(PLACE.folders), Certificates.Folder("/certificates"), Manage.Server(PLACE) } {
+        prepare()?
+        assert owner("allow", ALLOWED_HOME)?.changed && agent("expose", with_path("a.home.example", "127.0.0.1:1", "/\u{2028}x"))?.changed && as_user(1000, "pause", "", "")?.changed
+        let lines = std.sys.Fs.read_text("/data/changes.log")?.lines()
+        assert lines.len() == 6
+        for line in lines { assert std.json.decode<Change>(line)?.user != "" }
+        assert std.json.decode<Change>(lines[2])?.user == "u1000" && std.json.decode<Change>(lines[4])?.action == "pause"
+    }
+}
