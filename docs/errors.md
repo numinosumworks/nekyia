@@ -19,6 +19,8 @@ Every answer that is not `ok` has a fixed code, a plain cause and what to do nex
 | `HTTPS_NOT_SAFE` | This server has a public address. Blood's encryption is not audited, so Nekyia opens no HTTPS there | Use Nekyia on a server at home, or let the service do its own encryption |
 | `CLUSTER_UNREACHABLE` | The cluster cannot be read, so its routes cannot be updated. The saved ones are still served | Check that the cluster runs. If it was installed again, the owner runs `sudo nekyia connect` |
 | `TOO_MANY_CALLS` | One user has too many programs that ask Nekyia at the same time | Try again in a few seconds |
+| `CLUSTER_NOT_SUITABLE` | Nekyia cannot use this cluster: there is no k3s on this server, or its Gateway API is missing or too old | Do what `next` says |
+| `TRAEFIK_STILL_ON` | k3s did not turn Traefik off, so ports 80 and 443 are still in use | Look at the state of k3s with the command in `next`, and then run `sudo nekyia connect` again |
 | `APPROVAL_NEEDED` | Only the owner can do this | Give the owner the exact command in `next`. An agent never runs it itself |
 | `CHANGES_PAUSED` | The emergency stop is on | The owner runs `sudo nekyia resume` |
 | `CHANGE_LIMIT_REACHED` | There were too many changes in the last hour | Wait until the time in `until`, or the owner runs `sudo nekyia limit NUMBER` |
