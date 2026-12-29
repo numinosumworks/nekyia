@@ -1,0 +1,68 @@
+name: benchmark
+
+on:
+  # Only when the benchmark itself changes: it says nothing about right or wrong.
+  push:
+    paths: [tools/benchmark.py, .github/workflows/benchmark.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: benchmark-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  benchmark:
+    name: benchmark (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            sha256: 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
+            oha: amd64
+            oha_sha256: 85c6eb98066b8c8bd513b2dd96fafd8f9863249ea653606bae1ca2e3a75c43d2
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            sha256: 5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870
+            oha: arm64
+            oha_sha256: 0b360c858f6277a5fca691d38adbd2dbc8c344d049ddf1a12fee8a762351ea24
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Blood
+        env:
+          BLOOD_VERSION: 0.0.26
+          ARCH: ${{ matrix.arch }}
+          SHA256: ${{ matrix.sha256 }}
+        run: |
+          archive="$RUNNER_TEMP/blood.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/blood-$BLOOD_VERSION-linux-$ARCH.tar.gz"
+          echo "$SHA256  $archive" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/blood"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - name: Show versions
+        run: |
+          uname -m
+          blood --version
+          clang --version
+      - run: blood build nekyia.main -o target/nekyia
+      - name: Get the program that makes the requests
+        env:
+          OHA: ${{ matrix.oha }}
+          SHA256: ${{ matrix.oha_sha256 }}
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/oha" "https://github.com/hatoo/oha/releases/download/v1.17.0/oha-linux-$OHA"
+          echo "$SHA256  $RUNNER_TEMP/oha" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/oha"
+      - run: python3 tools/benchmark.py target/nekyia "$RUNNER_TEMP/oha" "$RUNNER_TEMP/result" 3
+      - name: Show the result
+        run: |
+          cat "$RUNNER_TEMP/result/table.md" >> "$GITHUB_STEP_SUMMARY"
+          cat "$RUNNER_TEMP/result/result.json"
