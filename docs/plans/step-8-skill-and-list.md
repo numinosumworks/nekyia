@@ -14,7 +14,7 @@
 1. `docs/tools.md` and `docs/errors.md`: done
 2. `tools/fresh-agent.py` and `evals/fresh-agent.md`. Test: the check fails with the faults and passes after a scripted repair: done
 3. `skills/nekyia-operator/`, `skills/nekyia-developer/` and `CHANGELOG.md`: done
-4. The fresh-agent test itself: not run, see the progress file
+4. The fresh-agent test itself: done, passed
 5. The last run of all tests on the final code, and the text of the pull request
 
 ## End check

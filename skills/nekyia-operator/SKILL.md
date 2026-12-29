@@ -28,10 +28,11 @@ Nekyia is a gateway for a home network. It receives web traffic on ports 80 and 
 | `nekyia expose NAME --to ADDRESS:PORT --passthrough` | Pass encrypted connections on unopened. The service has the certificate itself |
 | `nekyia remove ROUTE` | Remove a route that was made with `expose` |
 | `nekyia undo [NUMBER]` | List the last changes, or go back to the routes from before one. Later changes are undone too |
+| `nekyia pause` | Stop all changes at once, in an emergency |
 | `nekyia report [--with-names]` | Save a file about a fault in Nekyia itself. The owner must approve the exact text before anyone sends it |
 
 - **Changes take two steps.** The first call changes nothing: it shows what will happen and the command that confirms it. Read that, and then run the command it shows. `pause` is the only one that works at once.
-- **`--json`** gives the full answer. When `ok` is `false`, `code` says what is wrong, `cause` why, and `next` what to do. A `next` with `"needs": "owner"` is for the owner.
+- **`--json`** gives the full answer. A refusal is always JSON. When `ok` is `false`, `code` says what is wrong, `cause` why, and `next` what to do. A `next` with `"needs": "owner"` is for the owner.
 - **Exit status:** 0 is good, 1 means that `doctor` found faults, and 2 means that the command was refused.
 - **Over MCP** the same nine tools come from the program `nekyia mcp`.
 
@@ -40,7 +41,9 @@ Nekyia is a gateway for a home network. It receives web traffic on ports 80 and 
 1. Check that the service answers: `curl -sS http://ADDRESS:PORT/`
 2. Run `nekyia expose NAME --to ADDRESS:PORT`, read the preview, and run the command that confirms it.
 3. Test it through Nekyia, on the server itself: `curl -sS -H 'Host: NAME' http://127.0.0.1/`
-4. Run `nekyia doctor`. `DNS_MISSING` means that visitors cannot find the name yet. The owner adds a record in the router or DNS server. Nekyia cannot do that.
+4. Run `nekyia doctor`. `DNS_MISSING` means that visitors cannot find the name yet. The owner adds a record in the router or DNS server. Nekyia cannot do that. `doctor` still exits with 1 when only `DNS_` codes are left, and then your part is done.
+
+When the owner first has to allow the name, the route does not exist yet: run `nekyia expose` after the owner allowed it. `allow` opens the name for plain web traffic on port 80 and for unopened encrypted connections on port 443.
 
 ## Finding out why a site does not work
 
@@ -52,7 +55,7 @@ Nekyia is a gateway for a home network. It receives web traffic on ports 80 and 
 
 | Code | What to do |
 |---|---|
-| `SERVICE_UNREACHABLE` | Check whether the service runs and on which port (`ss -ltn`). Start it, or correct the route |
+| `SERVICE_UNREACHABLE` | Check whether the service runs and on which port (`ss -ltn`). Start it, or correct the route. When their ports differ, the start program or the settings of the service say which one is right |
 | `ROUTE_REFUSED`, `ROUTE_FILE_DAMAGED` | Read the cause, and repair the file or the object in the cluster. For a damaged file, the last working version stays in use |
 | `NO_ROUTE` | Look at `nekyia routes`, and use `expose` when the route is missing |
 | `ROUTE_CONFLICT` | Look at the other route first. It may be there on purpose |
@@ -71,7 +74,7 @@ To move a route made with `expose` to another address, remove it and expose it a
 
 ## Route files
 
-Routes can also come from Gateway API files in `/etc/nekyia/routes`. Nekyia reads a changed file by itself. Only the owner can add files there, and you can change a file only when the owner gave you the rights to it. For a new route, use `expose`. A service outside a cluster needs three objects, whose names and namespace fit each other:
+Routes can also come from Gateway API files in `/etc/nekyia/routes`. Nekyia reads a changed file by itself. Only the owner can add files there, and you can change a file only when the owner gave you the rights to it. For a new route, use `expose`. Write into the existing file: `sed -i` and some editors make a new file in that folder, which is refused. A service outside a cluster needs three objects, whose names and namespace fit each other:
 
 ```yaml
 apiVersion: gateway.networking.k8s.io/v1
