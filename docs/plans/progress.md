@@ -88,5 +88,6 @@ The list from [the design](../design.md). A box is ticked only after the command
 
 ## Next
 
-1. Look at the GitHub runs of the newest commit. The repairs after the review of steps 6 and 7 changed the code, so all six workflows must pass again.
-2. After a change of the code, run everything again on GitHub. All six workflows passed on commit `8f82816` and again on `5a17b65`, and only documents changed after the first. `traffic` takes about an hour. A push does not cancel a running one, but the new run waits for it, and a newer push replaces the one that waits.
+1. All six workflows must pass on the newest commit. On `219b9e0`, `check`, `cluster`, `conformance`, `install` and `proof` passed. `traffic` takes about an hour. A push does not cancel a running one, but the new run waits for it, and a newer push replaces the one that waits.
+2. No second agent has looked at the fourth round of repairs yet. [The review](../reviews/cluster-and-install.md) says what changed.
+3. [The benchmark](../benchmark.md) runs on GitHub when `tools/benchmark.py` or its workflow changes. Copy new numbers into the document by hand.

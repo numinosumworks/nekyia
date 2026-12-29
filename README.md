@@ -49,6 +49,7 @@ One person with a home server or a few machines, and an AI agent that looks afte
 | [Design](docs/design.md) | What Nekyia does, how it works and when it is done |
 | [Tools](docs/tools.md) | Every command, for agents and for the owner |
 | [Error codes](docs/errors.md) | What each one means and what to do |
+| [Benchmark](docs/benchmark.md) | Size, memory and speed next to five other gateways |
 | [Decisions](docs/adr/README.md) | Important choices and why they were made |
 | [Rules](RULES.md) | The rules this project follows, and its exceptions |
 | [AGENTS.md](AGENTS.md) | Instructions for agents working on this project |
