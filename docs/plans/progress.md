@@ -16,7 +16,7 @@ Read [the assignment](first-version.md) first, then continue from "Next".
 | 4 | Encryption | done, [reviewed](../reviews/traffic.md) |
 | 5 | Agent interface | done, [reviewed](../reviews/agent.md) |
 | 6 | Kubernetes | busy: built, and all 50 official tests pass. The review by a second agent is missing |
-| 7 | Install, upgrade, rollback, uninstall | busy: everything passes on Debian 12 and 13 and Ubuntu 24.04 and 26.04 in containers. GitHub's own machine and k3s are running, then the review |
+| 7 | Install, upgrade, rollback, uninstall | busy: everything passes on the four systems in containers on both processors, and on GitHub's x86-64 machine, also beside k3s (run 52418955410). On GitHub's arm64 machine another program uses port 443, so Nekyia refuses to install. The review follows |
 | 8 | Operator skill, documents and the full list | busy: `docs/tools.md` is made from the program, the skills are blocked |
 
 ## Testing and when it is done

@@ -48,6 +48,8 @@ jobs:
           blood --version
           clang --version
       - run: blood build nekyia.main -o target/nekyia
+      - name: Show which programs listen already
+        run: sudo ss -Hltnp
       - name: Install k3s as a service
         env:
           K3S: https://github.com/k3s-io/k3s/releases/download/v1.37.4%2Bk3s1
