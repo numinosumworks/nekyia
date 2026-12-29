@@ -143,8 +143,9 @@ spec:
 
 def prepare():
     for place in ["few", "many"]: os.makedirs(f"{folder}/{place}")
-    run("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "2", "-subj", "/CN=home.example", "-addext", "subjectAltName=DNS:*.home.example",
+    run("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "2", "-subj", "/CN=home.example", "-addext", "subjectAltName=DNS:*.home.example", "-addext", "basicConstraints=critical,CA:FALSE",
         "-keyout", f"{folder}/few/key.pem", "-out", f"{folder}/few/cert.pem")
+    # Without CA:FALSE, openssl makes a certificate that Nekyia refuses for a server.
     # A throwaway key: some gateways do not run as the user who made it.
     os.chmod(f"{folder}/few/key.pem", 0o644)
     for f in ["key.pem", "cert.pem"]: shutil.copy(f"{folder}/few/{f}", f"{folder}/many/{f}")
@@ -322,7 +323,14 @@ names = list(IMAGES)
 result = {"machine": run("lscpu"), "kernel": os.uname().release, "images": IMAGES, "rounds": rounds, "sizes": {n: sizes(n) for n in names}, "direct": [], "runs": {n: [] for n in names}}
 # A setting that does not work shows here, and not after half an hour.
 for name in names:
-    for place in ["few", "many"]: Gateway(name, place).stop()
+    for place in ["few", "many"]:
+        g = Gateway(name, place)
+        hold(g)
+        for port in [WEB, SECURE]:
+            if not load(port, "-c", "16", seconds=1)["good"]: raise SystemExit(f"{name} answers nothing on port {port}")
+            big(port)
+        g.stop()
+    print(name, "works", flush=True)
 for i in range(rounds):
     result["direct"].append({**load(SERVICE, "-c", str(VISITORS)), "new": load(SERVICE, "-c", str(VISITORS), "--disable-keepalive")["each_second"], "big_mb_s": big(SERVICE)})
     first = i * 2 % len(names)
