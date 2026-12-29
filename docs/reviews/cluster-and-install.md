@@ -386,3 +386,61 @@ By reading only, unless it says otherwise:
 - Nothing was run with systemd, k3s, a real full disk or a real power failure. The fake stops the system commands, but files that Nekyia writes itself are still written after the stop.
 - Whether visitors wait while a large table is made.
 - The benchmark and its workflow, as asked. `tools/traffic-test.py`, `install.sh` and `tools/make-release.sh` were not run.
+
+## Fifth look
+
+2026-12-29 · by the reviewer, who did not write the repairs
+
+This looks at commit 991c732 (the repairs of the fourth look) and 689fb7a (the changes for the agreement between the works), with 27a30d8, which accepts decision 0008. There is **one serious finding, 50**, and it is of a class that three rounds of repairs have each left in another form. The rest is small. The benchmark was left out, as asked.
+
+All 50 older public tests of the review pass, and none was changed. The 16 tests of the author and the 3 of the connect tests pass, and so do the 16 older private ones that should. `src/review_repairs_4_tests.blood` has 2 new tests, both failing, each a small fault. Run them with `blood test src/review_repairs_4_tests.blood`.
+
+"Seen" means that a test or a command showed it, "read" that nothing was run. The commands for 50 and for the keys were run in `debian:13-slim` with `--memory=1g --cpus=1 --network none`, and the containers were stopped.
+
+### The fourth look's findings
+
+| Finding | Verdict | How |
+|---|---|---|
+| 44 | Repaired. `restore` of an own copy removes the cluster file before it copies the new one, so it writes through no link | Seen |
+| 45 | Repaired for allowed names and route files in /etc/nekyia/routes. Two small gaps are left, see 48 and 49 | Seen |
+| 46 | Repaired. `explain` now names a route in a file that keeps a name without being served | Seen |
+| 47 | Repaired. `routes` and `status` now say that a name of a served cluster route is not allowed, or is left out | Seen |
+| F1 | Repaired, the same as 44 | Seen |
+| F2 | Repaired. Links in the data of an own copy are refused, not followed. `names_allowed` reads `gateway.yaml` only when it is a real file | Seen |
+| F3 | Repaired. A refused route stops looking for more addresses, and the addresses are sorted, so the time no longer grows with their square. Eight routes with 1000 addresses each took 0.26 s, as did one | Seen |
+| 3, 42 | Left as they are on purpose | Not checked again |
+
+### Answers to the questions
+
+1. **Is the own copy that a link or a pipe makes impossible to restore clear enough?** Only partly (seen). The refusal names the path, for example "data/other.json is a link or no file". But it then says "Put the file itself there", which the owner cannot do in a copy that only root can reach. For an own copy the message should say to remove that file as root. Small, see 51.
+2. **New faults?** One serious, 50, and the small 48 and 49. I went through every command that root runs in `src/install.blood`. The ones that write into or read from a folder that the service owns are `cp -a` of the data in `save_state_and` and `backup_state`. The others write into folders that only root can change (`$STATE_BEFORE.part`, `$RESTORE_FROM`, `/usr/local/lib/nekyia`), move between them, or read files that only root writes.
+3. **The new parts.** `lacks` and `names_allowed` work, with the gap 48. The shorter `end_change` keeps the mark only while the good copy is elsewhere, which is right. The end of `restore_state` removes the mark because the owner chose the state, which brings 49. The break in `add_world` and the sort in `resolve` repair F3. `missing_part` and the new part of `explain` repair 47 and 46.
+4. **The keys (B).** An agent is in the group `nekyia`, not in `nekyia-keys`, so it cannot read a key through the group. On a fresh install the folder becomes `2750 root:nekyia-keys` (seen), and an agent could not list it. `groupadd` is guarded by `has_group`, and run as `--system`; when the group exists it is reused. Two small points, see 52. I did not find a moment during install, upgrade, rollback, restore or uninstall when an agent gains the group `nekyia-keys` or reaches the folder.
+5. **`connect --config FILE` (B).** The file is read by root, but only after the running Nekyia has said that the caller may connect. An error never carries a part of the file, so the token cannot reach an answer, a log or the list of processes (read and seen in the generic messages). The token is sent only to the server that the configuration names, and that address must be `https://NAME:PORT`. `uninstall` leaves a cluster alone that came with `--config`: it only forgets it, and does not remove the account (seen in the code and the preview). Two small points, see 53.
+
+### Serious
+
+- **50.** One recursive copy that root makes needs another way. The folder is the one that the service owns, and the service can change it while root copies it. Details are only in the private file (new in the sense that the earlier repairs do not cover it, seen in a container; the full chain to a read by the service could not be driven from a Blood test). It is the same class as 20a, 44 and F1, and should be repaired before a release.
+
+### Small
+
+- **48.** A route that `expose` made, whose file is in `$DATA/routes`, is not counted when Nekyia decides whether a cut-off change lost something. `lacks` compares only the allowed names and the files in `/etc/nekyia/routes`. So when such a route file is the only thing lost, the mark is removed and `doctor` goes silent, although the good copy still has it (`src/install.blood:197`, seen). Test: "routes made with expose that are still lost are not forgotten".
+- **49.** After a second cut-off change, the good copy moves to a folder with a time in its name, and `doctor` names the new place. But the owner who still runs the older advice `sudo nekyia restore /var/lib/nekyia-before` gets a preview that does not say this is no longer the good copy, and a restore of it removes the mark and orphans the real copy (`src/install.blood:682`, seen). The copy stays on the disk. Test: "the preview of a restore says when another copy is the good one".
+- **51.** The refusal for a link in an own copy tells the owner to put the file itself there, which does not fit a copy of root (see question 1, read).
+- **52.** The group and mode of `/etc/nekyia/certificates` are set only on a fresh install. An upgrade does not correct a folder that an earlier version or the owner left with the group `nekyia`, so a key in it could stay readable by an agent (seen that such a folder lets an agent read, read that upgrade does not change it). And when a group `nekyia-keys` exists already with a member, the install reuses it, and that member can read the keys (read). Both need something from before the install, so they are small.
+- **53.** `connect --config` reads the file size with `stat`, which follows a link, and then reads the file; a configuration that is a link to an endless device is read without a size limit. And the certificate of the authority may be a path, which root then reads from anywhere. Both only harm the owner who runs the command, so they are small (read).
+
+### Checked and found good
+
+- Every command that root runs in `src/install.blood`, for the question who can write at each path and what a link would do. Only the copy of the data folder is a worry, see 50.
+- `uninstall` forgets a cluster that came with `--config` and keeps its account; it removes the account only for a cluster that Nekyia set up itself (seen).
+- A token from `connect --config` does not reach an answer, a log or the list of processes (seen in the messages, read in the code).
+- On a fresh install an agent cannot read a key or list `/etc/nekyia/certificates` (seen).
+- `restore` of an own copy takes a link only between the route files, where only root writes, and refuses one in the data (seen).
+
+### Not checked
+
+- Nothing was run with systemd, k3s, a real cluster, a real full disk or a real power failure. The fake stops the system commands, but files that Nekyia writes itself are still written after the stop.
+- The full chain of 50 to a read by the service was not driven from a test; the copy and the `chown` were shown in a container.
+- Whether `cp` on the owner's real system behaves as coreutils 9.7 did.
+- `tools/cluster-test.py`, `tools/fake-cluster-test.py`, `tools/install-test.py`, `install.sh`, `tools/make-release.sh`, and the benchmark, as asked.
