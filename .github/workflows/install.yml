@@ -90,6 +90,11 @@ jobs:
           docker cp "$RUNNER_TEMP/k3s/k3s" system:/usr/local/bin/k3s
           docker cp "$RUNNER_TEMP/k3s/install.sh" system:/k3s-install.sh
           timeout 120 sh -c 'until docker exec system systemctl is-system-running | grep -qE "^(running|degraded)$"; do sleep 1; done'
+          # Some of GitHub's arm64 machines have a proxy of their own on this address and port.
+          docker exec --detach system python3 -c 'import socket, time; s = socket.create_server(("127.0.0.2", 443)); time.sleep(60)'
+          timeout 20 docker exec system sh -c 'until ss -Hltn "sport = :443" | grep -q 127.0.0.2; do sleep 0.2; done'
+          docker exec system python3 /install-test.py /releases --busy --port-used
+          timeout 90 docker exec system sh -c 'while ss -Hltn "sport = :443" | grep -q 127.0.0.2; do sleep 1; done'
           docker exec system mount --make-rshared /
           docker exec --env INSTALL_K3S_SKIP_DOWNLOAD=true system sh /k3s-install.sh
           timeout 240 docker exec system sh -c 'until curl -s http://127.0.0.1 | grep -q "404 page not found"; do sleep 2; done' || {
@@ -99,7 +104,7 @@ jobs:
           }
           docker exec system python3 /install-test.py /releases --busy --k3s
           docker rm --force --volumes system
-      # GitHub's arm64 machine has a proxy of its own on 127.0.0.2:443. It stays on, and Nekyia must refuse.
+      # Some of GitHub's arm64 machines have a proxy of their own on 127.0.0.2:443. It stays on, and Nekyia must refuse.
       - name: The same on this machine
         id: machine
         run: |

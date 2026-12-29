@@ -16,7 +16,7 @@ Read [the assignment](first-version.md) first, then continue from "Next".
 | 4 | Encryption | done, [reviewed](../reviews/traffic.md) |
 | 5 | Agent interface | done, [reviewed](../reviews/agent.md) |
 | 6 | Kubernetes | busy: built, and all 50 official tests pass. The review by a second agent is missing |
-| 7 | Install, upgrade, rollback, uninstall | busy: everything passes on the four systems in containers on both processors, and on GitHub's x86-64 machine, also beside k3s (run 52418955410). GitHub's arm64 machine has its own proxy on `127.0.0.2:443`, so there Nekyia must refuse, and k3s is tested in a container. The review follows |
+| 7 | Install, upgrade, rollback, uninstall | busy: everything passes on both processors, on the four systems in containers and on GitHub's own machines, also beside k3s. The review by a second agent is missing |
 | 8 | Operator skill, documents and the full list | busy: `docs/tools.md` is made from the program, the machine and the check for the fresh-agent test are ready and tried with a scripted repair, the skills are blocked |
 
 ## Testing and when it is done
@@ -36,7 +36,7 @@ The list from [the design](../design.md). A box is ticked only after the command
 | [x] | Hidden instructions in a route's name or label change nothing | `tools/cluster-test.py target/nekyia` on real k3s, `python3 tools/review-agent.py target/nekyia` | Passed, GitHub `cluster` run 52412641720, x86-64 and arm64 |
 | [x] | Broken and hostile requests do not stop the program or reach the wrong service | `python3 tools/traffic-test.py target/nekyia` | Passed on the Mac, 2026-12-28 23:48 |
 | [x] | During an emergency stop, traffic flows while every change is refused | `python3 tools/agent-test.py target/nekyia` | Passed, GitHub `check` run 52412641753 |
-| [ ] | Install, upgrade, a broken upgrade and uninstall on a clean machine, and Traefik comes back | | Not tested |
+| [x] | Install, upgrade, a broken upgrade and uninstall on a clean machine, and Traefik comes back | `python3 tools/install-test.py RELEASES`, also with `--k3s` | Passed, GitHub `install` run 52434646129, commit `efed01d`, x86-64 and arm64: Debian 12 and 13, Ubuntu 24.04 and 26.04, and GitHub's own machines. Some of GitHub's arm64 machines have a proxy on `127.0.0.2:443`. There the test only shows that Nekyia refuses to install |
 | [ ] | A fresh agent exposes a service and fixes three planted faults | | Not tested |
 | [x] | Under 20 MB, and under 50 MB of memory when idle | size of `target/nekyia`, `python3 tools/traffic-test.py target/nekyia` | Program 3.6 MB on x86-64. Memory when idle 6.6 MB on x86-64 and 5.7 MB on arm64, GitHub runs 52412641753 and 52418955475 |
 
@@ -83,6 +83,6 @@ The list from [the design](../design.md). A box is ticked only after the command
 
 ## Next
 
-1. Read the GitHub run `install`, also for k3s in a container on arm64, and repair what is red.
-2. A second agent reviews steps 6 and 7. The Mac was too short of memory for new agents, so this waits until it is not.
-3. The skills, when the owner allows those files. Then the test in `evals/fresh-agent.md`.
+1. A second agent reviews steps 6 and 7. The Mac was too short of memory for new agents, so this waits until it is not.
+2. The skills, when the owner allows those files. Then the test in `evals/fresh-agent.md`.
+3. Read the GitHub runs of the last commit, above all `traffic`, which takes 70 minutes and is cancelled by every push.
