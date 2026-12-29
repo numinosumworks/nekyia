@@ -3,10 +3,10 @@ Only on 127.0.0.1.
 
 python3 tools/review-reuse.py PROGRAM
 """
-import atexit, os, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+import atexit, http.server, os, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 
 program = os.path.abspath(sys.argv[1])
-WEB, FIRST, SECOND = 18190, 18191, 18192
+WEB, FIRST, SECOND, SINGLE = 18190, 18191, 18192, 18193
 failed, lock = [], threading.Lock()
 is_open = set()  # The connections that Nekyia has to the services.
 
@@ -22,7 +22,7 @@ def answer(body): return b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s" % (l
 def service(sock, name):
     """Answers with its own name and the path, and keeps the connection."""
     with lock: is_open.add(sock)
-    data = b""
+    data, count = b"", 0
     try:
         while True:
             while b"\r\n\r\n" not in data:
@@ -31,6 +31,8 @@ def service(sock, name):
                 data += got
             start, data = data.split(b"\r\n\r\n", 1)
             path = start.split(b" ")[1]
+            count += 1
+            if path == b"/drop" and count > 1: return
             if path == b"/upload":
                 # Takes a part, refuses the rest and closes, as many services do.
                 taken = len(data)
@@ -57,7 +59,15 @@ def listen(port, name):
     threading.Thread(target=loop, daemon=True).start()
 
 
+class Single(http.server.BaseHTTPRequestHandler):
+    """Python's own server without threads takes the next connection only after this one ends."""
+    protocol_version = "HTTP/1.1"
+    def do_GET(self): self.wfile.write(answer(b"single" + self.path.encode()))
+    def log_message(self, *_): pass
+
+
 listen(FIRST, b"first"); listen(SECOND, b"second")
+threading.Thread(target=http.server.HTTPServer(("127.0.0.1", SINGLE), Single).serve_forever, daemon=True).start()
 folder = tempfile.mkdtemp(prefix="nekyia-review-reuse-")
 atexit.register(shutil.rmtree, folder, True)
 data, routes, certificates = (folder + n for n in ("/data", "/routes", "/certificates"))
@@ -70,7 +80,7 @@ spec:
   listeners: [{{name: web, port: {WEB}, protocol: HTTP, hostname: "*.home.example"}}]
 """)
 with open(routes + "/services.yaml", "w") as f:
-    for name, port in (("first", FIRST), ("second", SECOND)): f.write(f"""apiVersion: v1
+    for name, port in (("first", FIRST), ("second", SECOND), ("single", SINGLE)): f.write(f"""apiVersion: v1
 kind: Service
 metadata: {{name: {name}}}
 spec: {{ports: [{{port: 80}}]}}
@@ -153,6 +163,22 @@ for s in socks: s.close()
 time.sleep(0.5)
 with lock: left = len(is_open)
 check("and none stays when the visitors left", left == 0, left)
+
+# Without a second try by the test itself, which would hide a lost answer.
+lost = 0
+for _ in range(20):
+    with socket.create_connection(("127.0.0.1", WEB), 5) as s:
+        s.settimeout(5)
+        for path in ("/before", "/drop"):
+            s.sendall(f"GET {path} HTTP/1.1\r\nHost: first.home.example\r\n\r\n".encode())
+            got = s.recv(65536)
+        lost += not got.endswith(b"first/drop")
+check("a request on a dead connection is sent once more", lost == 0, f"{lost} of 20 lost")
+
+with socket.create_connection(("127.0.0.1", WEB), 5) as s:
+    s.settimeout(5); s.sendall(b"GET /one HTTP/1.1\r\nHost: single.home.example\r\n\r\n"); s.recv(65536)
+    at = time.time(); got = ask("/two", "single"); took = time.time() - at
+check("a silent visitor does not keep a service that takes one connection at a time", got.endswith(b"single/two") and took < 2, f"{took:.1f} s")
 
 # On a Mac, the reset after the answer sometimes comes first, so not all of them have to arrive.
 good = sum(ask("/upload", method="POST", size=3_000_000).startswith(b"HTTP/1.1 413") for _ in range(60))
