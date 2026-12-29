@@ -1,6 +1,6 @@
 # 0008. Let other programs reach only their own certificates folder
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-29
 
 ## Context
@@ -25,5 +25,5 @@ On Debian 13, the user `sigillum` could then write a key with the mode `0640`. T
 
 ## Consequences
 
-- Nekyia needs no change for this. Sigillum has to follow it, so the owner decides for both.
+- Nekyia needs no change for this. Sigillum has to follow it.
 - When Nekyia is not installed, the folder is missing and the line in the unit must be left out.

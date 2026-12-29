@@ -81,6 +81,7 @@ The list from [the design](../design.md). A box is ticked only after the command
 | An encrypted connection for an unknown name just closes, without an alert | The official Gateway API tests ask for it |
 | A certificate without names is reported and not used | Nobody could say for which name it was made |
 | The token in `connect --config FILE` is that of Nekyia's own account, from `docs/cluster-account.yaml`. Nekyia does not make the account with the rights of somebody else | The agreement says that each work has an account with only the rights it needs. An administrator's token would lie in Nekyia's data folder |
+| Two steps for more speed are left out, on the branches `perf/fewer-system-calls` and `perf/reuse-connections` | Fewer system calls gave about 3% on the Mac and no clear gain on Linux. Using connections again is 2.6 to 2.9 times as fast, but two reviews each found a new problem. The owner decided this on 2026-12-29 |
 
 ## Agreement between the works (L8)
 
@@ -94,7 +95,7 @@ The owner approved [the agreement](https://github.com/numinosumworks/.github/blo
 | Answers | `nekyia version` had no `v` | It has | `src/main_tests.blood` |
 | Exit status | `serve` ended with 1 after a fault of the network, and 1 is only for `doctor` | It ends with 2 | None, because the test cannot cause this fault |
 
-No difference was found in places, ports, commands, codes, previews, the socket, the file for k3s, names with `numinosumworks.github.io/` and the order of starting. One question is open: how Sigillum reaches its own folder, in [decision 0008](../adr/0008-reach-the-certificates-folder.md).
+No difference was found in places, ports, commands, codes, previews, the socket, the file for k3s, names with `numinosumworks.github.io/` and the order of starting. How Sigillum reaches its own folder is in [decision 0008](../adr/0008-reach-the-certificates-folder.md).
 
 **Not tested yet:** a real certificate from Sigillum and a real Rubedo, because neither exists yet.
 
@@ -106,5 +107,5 @@ No difference was found in places, ports, commands, codes, previews, the socket,
 ## Next
 
 1. All six workflows must pass on the newest commit. On `219b9e0`, `check`, `cluster`, `conformance`, `install` and `proof` passed. `traffic` takes about an hour. A push does not cancel a running one, but the new run waits for it, and a newer push replaces the one that waits.
-2. No second agent has looked at the fourth round of repairs yet. [The review](../reviews/cluster-and-install.md) says what changed.
+2. No second agent has finished looking at the fourth round of repairs and at the changes for the agreement yet. [The review](../reviews/cluster-and-install.md) says what changed.
 3. [The benchmark](../benchmark.md) runs on GitHub when `tools/benchmark.py` or its workflow changes. Copy new numbers into the document by hand.
