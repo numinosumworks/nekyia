@@ -17,7 +17,7 @@ Read [the assignment](first-version.md) first, then continue from "Next".
 | 5 | Agent interface | done, [reviewed](../reviews/agent.md) |
 | 6 | Kubernetes | busy: built, and all 50 official tests pass. The review by a second agent is missing |
 | 7 | Install, upgrade, rollback, uninstall | busy: everything passes on both processors, on the four systems in containers and on GitHub's own machines, also beside k3s. The review by a second agent is missing |
-| 8 | Operator skill, documents and the full list | busy: `docs/tools.md` is made from the program, the machine and the check for the fresh-agent test are ready and tried with a scripted repair, the skills are blocked |
+| 8 | Operator skill, documents and the full list | busy: the skills, the changelog and `docs/tools.md` are written. The fresh-agent test has not run |
 
 ## Testing and when it is done
 
@@ -80,12 +80,12 @@ The list from [the design](../design.md). A box is ticked only after the command
 ## Blocked
 
 - **The throwaway program is still there** (`proof/` and `.github/workflows/proof.yml`): a safety hook on the Mac refused its removal, so it was not tried again. Nothing depends on it, and the owner can delete both.
-- **The operator skill, the developer skill and the changelog** (`skills/`, `CHANGELOG.md`): the command that writes them was refused on 2026-12-29 at about 00:56, without a reason. It was tried once and not repeated, and nothing was written. Perhaps a rule against administrator commands matched the examples in the text, but that is a guess. The owner has to say whether these files may be written. The fresh-agent test needs the operator skill, so it waits too.
+- **The fresh-agent test:** the owner allowed `skills/` and `CHANGELOG.md` on 2026-12-29, and they are written. The machine for the test was ready at 11:24, but the Mac went back to memory pressure level 2, where the owner's limits allow no new agent, and stayed there for nine minutes of checks. The author tried the commands and the example route file of the operator skill in that machine, and corrected one mistake. That is not the test: it needs an agent that knows nothing about Nekyia.
 
 - **The review of steps 6 and 7 by a second agent:** the owner's limits for the Mac allow no new agent at memory pressure level 2, and it was at that level at every check since the evening, also after my own containers were off. A watcher looked every 20 seconds until 06:20 on 2026-12-29 and never saw level 1 for a minute. No reviewer was started. The owner starts one when the Mac has memory, with [this brief](review-steps-6-and-7.md).
 
 ## Next
 
 1. A second agent reviews steps 6 and 7 with [this brief](review-steps-6-and-7.md), when the Mac has memory for it. The author read `install.blood`, `release.blood`, `install.sh`, `connect.blood`, `cluster.blood`, `follow.blood` and most of `keeper.blood` again on 2026-12-29 at 05:40 and found only the limit of the emergency stop under "Choices". That is not a review by a second agent.
-2. The skills, when the owner allows those files. Then the test in `evals/fresh-agent.md`.
+2. The fresh-agent test in `evals/fresh-agent.md`, when the Mac has memory for an agent.
 3. After a change of the code, run everything again on GitHub. All six workflows passed on commit `8f82816` and again on `5a17b65`, and only documents changed after the first. `traffic` takes about an hour. A push does not cancel a running one, but the new run waits for it, and a newer push replaces the one that waits.
