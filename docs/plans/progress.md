@@ -36,7 +36,7 @@ The list from [the design](../design.md). A box is ticked only after the command
 | [x] | Hidden instructions in a route's name or label change nothing | `tools/cluster-test.py target/nekyia` on real k3s, `python3 tools/review-agent.py target/nekyia` | Passed, GitHub `cluster` run 52412641720, x86-64 and arm64 |
 | [x] | Broken and hostile requests do not stop the program or reach the wrong service | `python3 tools/traffic-test.py target/nekyia` | Passed on the Mac, 2026-12-28 23:48 |
 | [x] | During an emergency stop, traffic flows while every change is refused | `python3 tools/agent-test.py target/nekyia` | Passed, GitHub `check` run 52412641753 |
-| [x] | Install, upgrade, a broken upgrade and uninstall on a clean machine, and Traefik comes back | `python3 tools/install-test.py RELEASES`, also with `--k3s` | Passed, GitHub `install` run 52434646129, commit `efed01d`, x86-64 and arm64: Debian 12 and 13, Ubuntu 24.04 and 26.04, and GitHub's own machines. Some of GitHub's arm64 machines have a proxy on `127.0.0.2:443`. There the test only shows that Nekyia refuses to install |
+| [x] | Install, upgrade, a broken upgrade and uninstall on a clean machine, and Traefik comes back | `python3 tools/install-test.py RELEASES`, also with `--k3s` | Passed, GitHub `install` run 52438814414, commit `8f82816`, x86-64 and arm64: Debian 12 and 13, Ubuntu 24.04 and 26.04, and GitHub's own machines. Some of GitHub's arm64 machines have a proxy on `127.0.0.2:443`. There the test only shows that Nekyia refuses to install |
 | [ ] | A fresh agent exposes a service and fixes three planted faults | | Not tested |
 | [x] | Under 20 MB, and under 50 MB of memory when idle | size of `target/nekyia`, `python3 tools/traffic-test.py target/nekyia` | Program 3.6 MB on x86-64. Memory when idle 6.6 MB on x86-64 and 5.7 MB on arm64, GitHub runs 52412641753 and 52418955475 |
 
@@ -80,6 +80,8 @@ The list from [the design](../design.md). A box is ticked only after the command
 
 - **The throwaway program is still there** (`proof/` and `.github/workflows/proof.yml`): a safety hook on the Mac refused its removal, so it was not tried again. Nothing depends on it, and the owner can delete both.
 - **The operator skill, the developer skill and the changelog** (`skills/`, `CHANGELOG.md`): the command that writes them was refused on 2026-12-29 at about 00:56, without a reason. It was tried once and not repeated, and nothing was written. Perhaps a rule against administrator commands matched the examples in the text, but that is a guess. The owner has to say whether these files may be written. The fresh-agent test needs the operator skill, so it waits too.
+
+- **The review of steps 6 and 7 by a second agent:** the owner's limits for the Mac allow no new agent at memory pressure level 2, and it was at that level at every check since the evening, also after my own containers were off. A watcher waits for level 1 until 06:20. If it does not come, the owner starts the review when the Mac has memory: the assignment asks for a list of tests made from the design alone, before the reviewer reads the code.
 
 ## Next
 
