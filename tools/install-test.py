@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Installs, upgrades, breaks, restores and removes Nekyia on a machine with systemd.
 
-Use: sudo python3 tools/install-test.py RELEASES [--busy] [--k3s]
+Use: sudo python3 tools/install-test.py RELEASES [--busy] [--k3s | --port-used]
 
 RELEASES is the folder that tools/make-test-releases.sh filled. Only for a throwaway machine. With
 --k3s, k3s must run as a service with its Traefik. With --busy, other programs may change their own
-files meanwhile, so only /etc, /usr/local and everything named after Nekyia is compared.
+files meanwhile, so only /etc, /usr/local and everything named after Nekyia is compared. With
+--port-used, a program of the machine itself holds port 443, and Nekyia must refuse to install.
 """
 import http.server
 import json
@@ -23,6 +24,7 @@ import urllib.request
 RELEASES = os.path.abspath(sys.argv[1])
 K3S = "--k3s" in sys.argv
 BUSY = "--busy" in sys.argv
+PORT_USED = "--port-used" in sys.argv
 UNIT, PROGRAM = "/etc/systemd/system/nekyia.service", "/usr/local/bin/nekyia"
 failed = []
 
@@ -150,8 +152,16 @@ if not K3S:
     with socket.create_server(("0.0.0.0", 80)):
         done = install()
         check("a used port is found before anything changes", "PORT_IN_USE" in done.stdout and done.returncode != 0, done)
+if PORT_USED:
+    done = install()
+    check("a program of the machine on port 443 is found, with the command that shows it", done.returncode != 0 and "PORT_IN_USE" in done.stdout and "port 443" in done.stdout and "sudo ss -ltnp 'sport = :443'" in done.stdout, done)
+    check("nothing was installed", not os.path.exists(PROGRAM) and not os.path.exists(UNIT) and run("id", "nekyia").returncode != 0)
 after = machine()
 check("after all this, the machine is as before", after == before, [p for p in set(after) ^ set(before)] + [p for p in after if p in before and after[p] != before[p]])
+
+if PORT_USED:
+    print(f"{len(failed)} failed")
+    sys.exit(1 if failed else 0)
 
 done = install()
 check("one command installs Nekyia", done.returncode == 0 and active() == "active", done)

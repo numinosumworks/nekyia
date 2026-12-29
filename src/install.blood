@@ -227,7 +227,7 @@ fn install_service() -> str needs { std.sys.Process, std.sys.Fs, std.sys.Unix, s
     if !exists("/run/systemd/system") { fail stopped("INSTALL_FAILED", "This server does not use systemd", "install Nekyia on Debian or Ubuntu") }
     for port in [80u16, 443] {
         let user = program_at(port)
-        if user != "" { fail stopped("PORT_IN_USE", "Another program uses port $port$user. Nothing was changed", "stop that program, and install again") }
+        if user != "" { fail stopped("PORT_IN_USE", "Another program uses port $port$user. Nothing was changed", "sudo ss -ltnp 'sport = :$port' shows the program. Stop it, and install again") }
     }
     let effects = Effects { action: INSTALL, target: VERSION, lines: ["Installed Nekyia $VERSION as the service nekyia. It opens no port until a name is allowed"] }
     try {

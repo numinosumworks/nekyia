@@ -67,24 +67,58 @@ jobs:
             echo "::endgroup::"
           done
           [ -z "$failed" ] || { echo "failed on:$failed"; exit 1; }
-      - name: The same on this machine
-        run: |
-          sudo cp -r "$RUNNER_TEMP/releases" /releases
-          sudo chmod -R a+rX /releases
-          sudo python3 tools/install-test.py /releases --busy
-      - name: Install k3s as a service
+      - name: Get k3s
         env:
           K3S: https://github.com/k3s-io/k3s/releases/download/v1.37.4%2Bk3s1
           FILE: ${{ matrix.k3s }}
           SHA256: ${{ matrix.k3s_sha256 }}
         run: |
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/k3s" "$K3S/$FILE"
-          echo "$SHA256  $RUNNER_TEMP/k3s" | sha256sum -c -
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/install.sh" https://raw.githubusercontent.com/k3s-io/k3s/v1.37.4%2Bk3s1/install.sh
-          echo "ed01f89fd977bf20ac1516bbebf8370bf3ddbaa55dac8aba610956a4c78cc00b  $RUNNER_TEMP/install.sh" | sha256sum -c -
-          sudo install -m 0755 "$RUNNER_TEMP/k3s" /usr/local/bin/k3s
-          sudo INSTALL_K3S_SKIP_DOWNLOAD=true sh "$RUNNER_TEMP/install.sh"
-      - name: Wait until Traefik takes the traffic
-        run: timeout 240 sh -c 'until curl -s http://127.0.0.1 | grep -q "404 page not found"; do sleep 2; done'
-      - name: The same beside k3s, where Traefik comes back at the end
+          mkdir "$RUNNER_TEMP/k3s"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/k3s/k3s" "$K3S/$FILE"
+          echo "$SHA256  $RUNNER_TEMP/k3s/k3s" | sha256sum -c -
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/k3s/install.sh" https://raw.githubusercontent.com/k3s-io/k3s/v1.37.4%2Bk3s1/install.sh
+          echo "ed01f89fd977bf20ac1516bbebf8370bf3ddbaa55dac8aba610956a4c78cc00b  $RUNNER_TEMP/k3s/install.sh" | sha256sum -c -
+          chmod 0755 "$RUNNER_TEMP/k3s/k3s"
+      - name: The same beside k3s on Debian 13, where Traefik comes back at the end
+        run: |
+          sudo modprobe -a overlay br_netfilter
+          docker build --quiet --build-arg BASE=debian:13 --file tools/system.Dockerfile --tag nekyia-system tools
+          # k3s keeps its images on a real disk, not on the layers of the container.
+          docker run --detach --name system --privileged --cgroupns=private --tmpfs /run --tmpfs /tmp --volume /var/lib/rancher --volume /var/lib/kubelet nekyia-system
+          docker cp "$RUNNER_TEMP/releases" system:/releases
+          docker cp tools/install-test.py system:/install-test.py
+          docker cp "$RUNNER_TEMP/k3s/k3s" system:/usr/local/bin/k3s
+          docker cp "$RUNNER_TEMP/k3s/install.sh" system:/k3s-install.sh
+          timeout 120 sh -c 'until docker exec system systemctl is-system-running | grep -qE "^(running|degraded)$"; do sleep 1; done'
+          docker exec system mount --make-rshared /
+          docker exec --env INSTALL_K3S_SKIP_DOWNLOAD=true system sh /k3s-install.sh
+          timeout 240 docker exec system sh -c 'until curl -s http://127.0.0.1 | grep -q "404 page not found"; do sleep 2; done' || {
+            docker exec system k3s kubectl get pods -A
+            docker exec system journalctl --unit=k3s --no-pager --lines=60
+            exit 1
+          }
+          docker exec system python3 /install-test.py /releases --busy --k3s
+          docker rm --force --volumes system
+      # GitHub's arm64 machine has a proxy of its own on 127.0.0.2:443. It stays on, and Nekyia must refuse.
+      - name: The same on this machine
+        id: machine
+        run: |
+          sudo cp -r "$RUNNER_TEMP/releases" /releases
+          sudo chmod -R a+rX /releases
+          used=$(sudo ss -Hltnp 'sport = :443')
+          if [ -n "$used" ]; then
+            echo "::notice::Port 443 is used here, so this machine only shows that Nekyia refuses to install: $used"
+            sudo python3 tools/install-test.py /releases --busy --port-used
+          else
+            sudo python3 tools/install-test.py /releases --busy
+            echo "free=yes" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install k3s as a service
+        if: steps.machine.outputs.free == 'yes'
+        run: |
+          sudo install -m 0755 "$RUNNER_TEMP/k3s/k3s" /usr/local/bin/k3s
+          sudo INSTALL_K3S_SKIP_DOWNLOAD=true sh "$RUNNER_TEMP/k3s/install.sh"
+          timeout 240 sh -c 'until curl -s http://127.0.0.1 | grep -q "404 page not found"; do sleep 2; done'
+      - name: The same beside k3s on this machine
+        if: steps.machine.outputs.free == 'yes'
         run: sudo python3 tools/install-test.py /releases --busy --k3s
