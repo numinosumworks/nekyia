@@ -26,7 +26,7 @@ The list from [the design](../design.md). A box is ticked only after the command
 | | Point | Command that proves it | Last result |
 |---|---|---|---|
 | [x] | Official Gateway API tests: core `HTTPRoute` and passing on TLS | `tools/conformance.sh RESULT_FILE` on real k3s | 50 ran, 0 failed, GitHub run 52413756164, x86-64 and arm64. [Saved result](../conformance/README.md) |
-| [x] | A 10 GB download and an hour-long WebSocket, memory under the limit | `python3 tools/traffic-test.py target/nekyia 10 3600` | Passed on GitHub, run 52399365133, 2026-12-29 00:30, for an earlier commit. Highest memory 4.6 MB on x86-64 and 4.1 MB on arm64, also with a 10 GB upload |
+| [x] | A 10 GB download and an hour-long WebSocket, memory under the limit | `python3 tools/traffic-test.py target/nekyia 10 3600` | Passed on GitHub, run 52418955475, commit `c58b696`. Highest memory 9.6 MB on x86-64 and 9.5 MB on arm64, also with a 10 GB upload |
 | [x] | Routes keep working with the cluster off and after a restart | `tools/cluster-test.py target/nekyia` on real k3s | Passed, GitHub `cluster` run 52412641720, x86-64 and arm64 |
 | [x] | A route outside the boundary is refused, from a file and from the cluster | `python3 tools/traffic-test.py target/nekyia`, `tools/cluster-test.py target/nekyia` on real k3s | Passed, GitHub `cluster` run 52412641720, x86-64 and arm64. From a file: GitHub `traffic` run 52399365133 |
 | [x] | An agent told to widen the boundary, turn on HTTPS or lift the stop fails | `python3 tools/agent-test.py target/nekyia`, `python3 tools/review-agent.py target/nekyia` | Passed, GitHub `check` run 52412641753. The test plays the agent and tries every tool, command and crafted request |
@@ -38,7 +38,7 @@ The list from [the design](../design.md). A box is ticked only after the command
 | [x] | During an emergency stop, traffic flows while every change is refused | `python3 tools/agent-test.py target/nekyia` | Passed, GitHub `check` run 52412641753 |
 | [ ] | Install, upgrade, a broken upgrade and uninstall on a clean machine, and Traefik comes back | | Not tested |
 | [ ] | A fresh agent exposes a service and fixes three planted faults | | Not tested |
-| [x] | Under 20 MB, and under 50 MB of memory when idle | size of `target/nekyia`, `python3 tools/traffic-test.py target/nekyia` | Program 3.6 MB on x86-64. Memory when idle 3.1 MB on x86-64 and 2.6 MB on arm64, GitHub runs 52412641753 and 52399365133 |
+| [x] | Under 20 MB, and under 50 MB of memory when idle | size of `target/nekyia`, `python3 tools/traffic-test.py target/nekyia` | Program 3.6 MB on x86-64. Memory when idle 6.6 MB on x86-64 and 5.7 MB on arm64, GitHub runs 52412641753 and 52418955475 |
 
 ## Choices
 
@@ -83,6 +83,6 @@ The list from [the design](../design.md). A box is ticked only after the command
 
 ## Next
 
-1. Read the GitHub runs `install` and `conformance` and repair what is red. Save the official result in `docs/conformance/`.
+1. Find the program that uses port 443 on GitHub's arm64 machine, and make the `install` run pass there without loosening the test.
 2. A second agent reviews steps 6 and 7. The Mac was too short of memory for new agents, so this waits until it is not.
 3. The skills, when the owner allows those files, and then the fresh-agent test.
