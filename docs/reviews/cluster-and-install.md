@@ -315,3 +315,64 @@ By reading only:
 ### Not checked
 
 Nothing was run on a real server, with systemd, with k3s, or in a container. That leaves open: a real full disk and a real power failure (I11, I12), links in the folders of the service (I7), a wrong or expired certificate against a real server (K14), status conflicts with other controllers (K20), a `connect` that stops halfway (K22), and `install.sh` with another `PATH` (I21). `tools/cluster-test.py`, the conformance tools and `cluster.yml` were not read.
+
+## Fourth look
+
+2026-12-29 · by the reviewer, who did not write the repairs
+
+This looks at commit 219b9e0 and at the certificate commit b2fbaec, compared with 349cbf6. There is **one serious finding, 44**, and it is new. The rest is small.
+
+All 48 older public tests of the review pass, and none was changed. The 14 tests of the author pass, and so do the 16 older private ones that should. `src/review_repairs_3_tests.blood` has 5 new tests, of which 1 passes and 4 fail. The failing ones stay until the faults are repaired, so `tools/check.sh` fails until then. Run them with `blood test src/review_repairs_3_tests.blood -k "fourth: "`.
+
+"Seen" means that a test or a command showed it, "read" that nothing was run.
+
+### Was a test loosened?
+
+No. A route in that test now costs 65, for 64 matches and one address. 63 routes cost 4095 and fit into 4096, and the other 7 are refused. The new numbers follow from the new rule and are still exact.
+
+### Verdict for each finding
+
+| Finding | Verdict | How it was checked |
+|---|---|---|
+| 34a | Repaired. A route in a file keeps its name also when it is refused or names a wrong Gateway. `explain` does not say so, see 46 | Seen |
+| 34b | Repaired for the memory. A small part about time is left, details are private | Seen |
+| 34c | Repaired. The service is stopped first, and a link is removed and not followed | Seen |
+| 35 | Partly. Lost names are remembered, lost route files are not, see 45 | Seen |
+| 36, 37 | Repaired | Seen |
+| 38 | Repaired for both cases | Seen |
+| 39 | Repaired. The preview still says that it restarts k3s when k3s is gone | Seen, the last point read |
+| 40 | Repaired for names that a file has or that are over the limit. Names that the owner has not allowed are still left out, see 47 | Seen |
+| 41 | Repaired | Seen |
+| 43 | Repaired | Read |
+| 3, 42 | Left as they are on purpose | Not checked again |
+| Certificate for an authority | Good. The command in the advice gives `CA:FALSE` with OpenSSL 3.0, 3.5 and 4.1 and with LibreSSL 3.3 | Command seen, message read |
+
+### Serious
+
+- **44.** One step of `restore` needs another way. Details are only in the private file (new in 219b9e0, seen in a test, its commands were run in a container). It should be repaired before a release.
+
+### Small
+
+- **45.** Whether something is lost is decided by `gateway.yaml` alone (`src/install.blood:190` and `209`, seen). There are two gaps. In both, the good copy is still there under a name with a time, and the preview of the next change names it. After that change, `doctor` is silent.
+  - The power fails between the two moves that swap the route files. The names are there and the route files are not. The next change removes the mark. This is a short moment, and the test found it after 2 of the 50 steps at which it stopped a `restore`. Test: "after route files were lost, the next change still says where they are".
+  - After a loss, the owner allows one name again. The next change then takes that as whole. Test: "allowing one name again does not hide where the others are".
+- **46.** A file keeps a name and its route cannot be served, while the cluster serves a pattern around it. `explain` then says "No route matches this name and path" and advises `expose`, and does not name the route in the file (`src/look.blood:352`, seen). `status` does report that route (read). Test: "explain names the route in a file that keeps a name and is not served".
+- **47.** When the owner has allowed only some names of a cluster route, `routes` and `status` do not say that the others are left out. Only the state in the cluster does (`src/look.blood:126`, older than these repairs, seen). Test: "status and routes tell that a name of a served route is not allowed".
+
+### Checked and found good
+
+By reading only, unless it says otherwise:
+
+- `save_state_and` writes the name of the good copy before it moves that copy. When the power fails in between, `good_copy` falls back to `/var/lib/nekyia-before`, where it still is.
+- A copy is never moved into another one that has the same name.
+- `restore` keeps the chosen copy, and names the exact folder when it fails.
+- The mark `/var/lib/nekyia-unfinished` is in a folder of root, so the service cannot choose which copy is named.
+- `remove_access` runs after the service has stopped, and looks at the kind of `saved` without following it (seen).
+- `Table.owned` holds only names inside the boundary, and comes only from files.
+- A route pays for its addresses once, also with more than one parent. A route without a place in the table keeps no addresses (seen).
+
+### Not checked
+
+- Nothing was run with systemd, k3s, a real full disk or a real power failure. The fake stops the system commands, but files that Nekyia writes itself are still written after the stop.
+- Whether visitors wait while a large table is made.
+- The benchmark and its workflow, as asked. `tools/traffic-test.py`, `install.sh` and `tools/make-release.sh` were not run.
