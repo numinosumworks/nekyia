@@ -73,7 +73,7 @@ The list from [the design](../design.md). A box is ticked only after the command
 | A release is one file: five signed lines, the signature and the program | One file cannot be mixed up with another version, and nothing runs before the check |
 | `rollback` keeps the names and routes of today | A name that the owner took away must not come back with an older program |
 | A backup holds no certificates, private keys or cluster token | A backup is often copied to places that are less safe |
-| A name that has a route in a file belongs to that file, on every port and path. A pattern such as `*.home.example` in a file keeps every name that it stands for. The owner decided this on 2026-12-29 | Otherwise anyone who can add a route in the cluster could take requests from the owner's own route |
+| A name that has a route in a file belongs to that file, on every port and path. A pattern such as `*.home.example` in a file keeps every name that it stands for, also when Nekyia cannot serve the route. The owner decided the part about patterns on 2026-12-29 | Otherwise anyone who can add a route in the cluster could take requests from the owner's own route |
 | The routes of one namespace can have 4096 names and matches together, and all of the cluster 20480. Older routes go first | Keeps memory limited, and one user of the cluster cannot take the room of the others. The rest is refused, with the reason in the status |
 | `restore` shows which names the backup allows, and refuses links and a backup that changed after the preview | A backup lies in a place that others may be able to change |
 | When an upgrade is cut off, the version before stays, and `rollback` goes back to it | Nobody checked the new one yet |

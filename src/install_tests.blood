@@ -37,8 +37,9 @@ test "the routes of a cluster have a limit together, and those from files stay" 
     let routes: Vec<str> = []
     for i in 0..70 { routes.push(route_with("web", "r$i", "web", "a$i.home.example", "").replace("\"backendRefs\"", "\"matches\":[${std.text.join(matches, ",")}],\"backendRefs\"")) }
     let t = table_of([CLASSES, list_text("Gateway", gateway_with("web", "home", OPEN_80)), list_text("HTTPRoute", std.text.join(routes, ",")), list_text("Service", photos_in("web")), list_text("EndpointSlice", slice_to("web", "10.42.0.7", 80))])?
-    assert t.entries.len() == MAX_SPACE_ENTRIES
-    assert t.verdicts.filter({ v => v.accepted == "TooManyMatches" }).len() == 6
+    // Each route has 64 matches and one address, so 63 of them fit into 4096.
+    assert t.entries.len() == 63 * 64
+    assert t.verdicts.filter({ v => v.accepted == "TooManyMatches" }).len() == 7
 }
 
 test "after a cut-off upgrade, neither rollback nor another upgrade loses the version that worked" {
@@ -177,4 +178,27 @@ test "expose refuses a pattern that would take names from the cluster" {
         assert agent("expose", exposing("*.home.example", "192.0.2.5:80"))?.code == "ROUTE_CONFLICT"
         assert places() == "http://photos.home.example>10.42.0.66:80"
     }
+}
+
+test "after names were lost, further changes keep saying where the good copy is" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, Machine([]) } {
+        cut_off_without_names()?
+        for _ in 0..3 {
+            assert twice() { c => try rollback_program(c) }?.cause.contains("sudo nekyia restore ${good_copy()}")
+            assert has_home("${good_copy()}/data")
+        }
+        // Once the names are in use again, the next change ends it.
+        std.sys.write_text("$DATA/gateway.yaml", names_text("*.home.example"))?
+        let _ = twice() { c => try rollback_program(c) }?
+        assert !std.sys.Fs.exists(UNFINISHED)?
+    }
+}
+
+test "a file keeps the names of its listener too, also when it cannot be served" {
+    let files = World { source: .Files }
+    read_objects(mut files, HOME)?
+    let boundary = boundary_of(files.gateways)
+    read_objects(mut files, from_file("photos", "photos.home.example", 2342).replace("hostnames: [\"photos.home.example\"], rules: [{", "rules: [{filters: [{type: RequestMirror}], "))?
+    let t = build_table(boundary, [move files, cluster_world(lists_serving("a.home.example", "")?, [])?])
+    assert goes_to(t, "a.home.example") == "-"
 }

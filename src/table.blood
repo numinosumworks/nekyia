@@ -69,32 +69,38 @@ pub struct Table {
     entries: Vec<Entry> = [],
     served: Vec<Served> = [],
     verdicts: Vec<Verdict> = [],
+    /// The names and patterns of the routes in files, also of those that cannot be served.
+    owned: Vec<str> = [],
 }
 
 /// What the routes of the cluster cannot have, because a file has it or others need it.
 struct Room {
-    /// The names and patterns that have a route in a file.
-    owned: Vec<str>,
     /// The number of entries for each namespace, and for all of them.
     spaces: Map<str, u64>,
     total: u64,
+    /// How many addresses the services of the route have that is added now.
+    addresses: u64,
 }
 
 /// Makes the table from everything that was read. A name outside `boundary` never gets into it.
 /// Files go first: a name that the owner gave a route there belongs to it, also through a pattern.
 priv fn build_table(boundary: Vec<Allowed>, worlds: Vec<World>) -> Table {
     let table = Table {}
-    let room = Room { owned: [], spaces: Map.new(), total: 0 }
+    let room = Room { spaces: Map.new(), total: 0, addresses: 0 }
+    // A route in a file keeps its name also when Nekyia cannot serve it. Otherwise a mistake in the
+    // file would hand the visitors of that name to the cluster.
+    for world in worlds { if world.source == .Files { for route in world.routes { for h in route.hosts { for a in boundary { if common_names(a.host, h) is .Some(name) { own(mut table, name) } } } } } }
     for source in [Source.Files, .Cluster] {
         for world in worlds { if world.source == source { add_world(mut table, boundary, world, mut room) } }
-        if source == .Files { for e in table.entries { if !room.owned.contains(e.host) { room.owned.push(e.host.clone()) } } }
     }
     table.entries.sort_by { a, b => before(a, b) }
     table
 }
 
-/// The most entries that the routes of one namespace can have together, so that one user of the
-/// cluster cannot take the room of the others.
+fn own(mut table: Table, name: str) { if !table.owned.contains(name) { table.owned.push(name.clone()) } }
+
+/// The most entries that the routes of one namespace can have together, with the addresses of their
+/// services, so that one user of the cluster cannot take the room of the others.
 const MAX_SPACE_ENTRIES: u64 = 4096
 /// The most entries of all namespaces, so that they cannot fill the memory.
 const MAX_CLUSTER_ENTRIES: u64 = 20480
@@ -111,18 +117,25 @@ priv fn add_world(mut table: Table, boundary: Vec<Allowed>, world: World, mut ro
         let route = world.routes[i].clone()
         let rules: Vec<u64> = []
         let resolved: str = "ResolvedRefs"
+        room.addresses = 0
         for rule in route.rules {
             let choices: Vec<Choice> = []
             for b in rule.backends {
                 let choice = resolve(world, route, b)
                 if choice.fault.len() > 0 && resolved == "ResolvedRefs" { resolved = choice.fault.clone() }
+                room.addresses += choice.targets.len()
+                // Such a route is refused, so its addresses are of no use.
+                if world.source == .Cluster && room.addresses > MAX_SPACE_ENTRIES { choice.targets = [] }
                 choices.push(move choice)
             }
             rules.push(table.served.len())
             table.served.push(Served { source: world.source, route: route.meta.id.clone(), request: rule.request.clone(), answer: rule.answer.clone(), redirect: rule.redirect.clone(), choices })
         }
         let seen: Set<str> = Set.new()
+        let before = table.entries.len()
         for parent in route.parents { attach(mut table, boundary, world, route, parent, rules, resolved, mut room, mut seen) }
+        // Nobody can reach these services through this route.
+        if world.source == .Cluster && table.entries.len() == before { for r in rules { table.served[r].choices = [] } }
     }
 }
 
@@ -164,21 +177,24 @@ priv fn attach(mut table: Table, boundary: Vec<Allowed>, world: World, route: Ro
             if allowed.is_empty() {
                 if world.source == .Cluster && verdict.outside.len() >= KEPT_NAMES { verdict.more_outside += 1 } else { verdict.outside.push("${if name.len() == 0 { "*" } else { name.clone() }}:${l.port}") }
             }
+            // Without names of its own, a route has those of the listener.
+            if world.source == .Files { for host in allowed { own(mut table, host) } }
             if unsupported { continue }
             for host in allowed {
-                if world.source == .Cluster && room.owned.any({ o => o == host || fits_host(o, host) }) {
+                if world.source == .Cluster && table.owned.any({ o => o == host || fits_host(o, host) }) {
                     leave_out(mut verdict, host, "NameUsedByFile")
                     continue
                 }
                 let key = "${first_address(gateway)}|${l.port}|${protocol_text(protocol)}|$host"
                 if world.source == .Cluster && !seen.contains(key) {
                     let used = room.spaces.lookup(space) ?? 0
-                    if used + matches > MAX_SPACE_ENTRIES || room.total + matches > MAX_CLUSTER_ENTRIES {
+                    let cost = matches + if seen.is_empty() { room.addresses } else { 0 }
+                    if used + cost > MAX_SPACE_ENTRIES || room.total + cost > MAX_CLUSTER_ENTRIES {
                         leave_out(mut verdict, host, "TooManyMatches")
                         continue
                     }
-                    room.spaces.insert(space.clone(), used + matches)
-                    room.total += matches
+                    room.spaces.insert(space.clone(), used + cost)
+                    room.total += cost
                 }
                 if !verdict.hosts.contains(host) { verdict.hosts.push(host.clone()) }
                 if !seen.insert(key) { continue }

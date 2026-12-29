@@ -1,0 +1,205 @@
+namespace nekyia
+
+// Written for the third look at steps 6 and 7 by the reviewer, who did not write the repairs. What was
+// found is in docs/reviews/cluster-and-install.md. A test that fails here shows a fault that is not
+// repaired yet. The helpers are in the other tests of the review.
+
+/// A server whose power fails after `limit` commands: no later command does anything.
+layer Dying(limit: u64): std.sys.Process needs { std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let words: Vec<str> = [cmd.program.clone()]
+        for a in cmd.args { words.push(a.clone()) }
+        let line = std.text.join(words, " ")
+        let before = std.sys.Fs.read_text("/calls") ?? ""
+        std.sys.write_text("/calls", "$before$line\n")?
+        let said: Option<str> = if before.lines().len() >= limit { .None } else { play(line, words)? }
+        std.sys.Output { status: .Code { code: if said.is_some() { 0 } else { 1 } }, stdout: said ?? "", stderr: "", timed_out: false, elapsed_ms: 0 }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "/tmp/nekyia" }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } {}
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+fn names_text(host: str) -> str { boundary_text(Id { space: "default", name: "nekyia" }, [new_listener(.Http, host, 80)]) }
+
+/// An installed Nekyia with a real boundary and a version before.
+fn at_home() needs { std.sys.Fs } fails { std.sys.IoError } {
+    installed("0.1.0")?
+    std.sys.write_text(SPARE, "0.0.9")?
+    std.sys.write_text("$DATA/gateway.yaml", names_text("*.home.example"))?
+}
+
+/// A restore was cut off after it took the names away, and the service started with an empty folder.
+fn cut_off_without_names() needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Unfit } {
+    at_home()?
+    save_state()?
+    std.sys.Fs.remove_tree(DATA)?
+    std.sys.Fs.make_dir_all(DATA)?
+}
+
+fn has_home(folder: str) -> bool needs { std.sys.Fs } { (std.sys.Fs.read_text("$folder/gateway.yaml") ?? "").contains("*.home.example") }
+
+test "third: wherever a change is cut off, the names are in use or where Nekyia says" {
+    for kind in ["rollback", "restore", "own copy"] {
+        let wrong: Vec<str> = []
+        for limit in 0..50 {
+            provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live } {
+                at_home()?
+                backup_with("0.1.0")?
+                provide { Machine([]) } { if kind == "own copy" {
+                    save_state()?
+                    end_change()
+                } }
+                std.sys.write_text("/calls", "")?
+                let place: str = if kind == "own copy" { STATE_BEFORE } else { "/backups/one" }
+                provide { Dying(limit) } { let _ = twice() { c => if kind == "rollback" { try rollback_program(c) } else { try restore_state(place, c) } }? }
+                let is_told = std.sys.Fs.exists(UNFINISHED)? && has_home("$STATE_BEFORE/data")
+                if !has_home(DATA) && !is_told { wrong.push("$kind after $limit") }
+                // Then the owner does what Nekyia says.
+                if is_told { provide { Machine([]) } {
+                    let next = said_by() { => try restore_state(STATE_BEFORE, "") }?
+                    if next.cause != "" { wrong.push("$kind after $limit: ${next.cause}") }
+                } }
+            }
+        }
+        assert std.text.join(wrong, " | ") == ""
+    }
+}
+
+test "third: a second change that fails does not hide that the names of the first are gone" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, Machine([]) } {
+        cut_off_without_names()?
+        assert std.sys.Fs.exists(UNFINISHED)?
+        // Nothing answers in this test, so the rollback fails and is taken back.
+        let answer = twice() { c => try rollback_program(c) }?
+        assert answer.code == "UPGRADE_FAILED" && !has_home(DATA)
+        assert std.sys.Fs.exists(UNFINISHED)? || answer.cause.contains("$STATE_BEFORE-")
+    }
+}
+
+test "third: a restore that changed nothing does not count as cut off" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live } {
+        at_home()?
+        provide { Machine([]) } {
+            save_state()?
+            end_change()
+        }
+        // The disk is full before anything is changed.
+        provide { Machine(["cp -a $DATA $STATE_BEFORE.part"]) } { assert twice() { c => try restore_state(STATE_BEFORE, c) }?.code == "BACKUP_FAILED" }
+        assert has_home(DATA) && !std.sys.Fs.exists(UNFINISHED)?
+    }
+}
+
+test "third: the copy that doctor and the previews name is there" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live } {
+        provide { Machine([]) } { cut_off_without_names()? }
+        // The next change is cut off between two moves of `save_state`.
+        provide { Machine(["mv -f $STATE_BEFORE.part"]) } { assert !twice() { c => try rollback_program(c) }?.ok }
+        assert !std.sys.Fs.exists(UNFINISHED)? || has_home("$STATE_BEFORE/data")
+    }
+}
+
+test "third: Nekyia can restore its own copy when a route file is a link" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, Machine([]) } {
+        cut_off_without_names()?
+        // The owner keeps a route file elsewhere. `cp -a` keeps the link in the copy.
+        std.sys.Fs.make_dir_all("/home/owner")?
+        std.sys.write_text("/home/owner/photos.yaml", "x")?
+        std.sys.Fs.symlink("/home/owner/photos.yaml", "$STATE_BEFORE/routes/photos.yaml")?
+        assert said_by() { => try restore_state(STATE_BEFORE, "") }?.cause == ""
+    }
+}
+
+test "third: after a rollback that was cut off, the version before can restore the copy" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, Machine([]) } {
+        cut_off_without_names()?
+        // The newer version runs `rollback`, so it writes its own number into the copy.
+        std.sys.write_text("$STATE_BEFORE/$BACKUP_FILE", "{\"v\":1,\"version\":\"99.0.0\",\"time\":\"2026-01-01T00:00:00Z\"}")?
+        assert said_by() { => try restore_state(STATE_BEFORE, "") }?.cause == ""
+    }
+}
+
+test "third: uninstall ends when k3s is gone, or says what is in its way" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, Machine(["k3s"]) } {
+        at_home()?
+        std.sys.write_text(TRAEFIK_OFF, "disable+: [traefik]")?
+        let last = twice() { c => try uninstall_service(false, c) }?
+        for _ in 0..2 { last = twice() { c => try uninstall_service(false, c) }? }
+        assert !std.sys.Fs.exists(PROGRAM)? || shown(last).contains(TRAEFIK_WAITS)
+    }
+}
+
+test "third: a backup of a home that lost its names says so" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, Machine([]) } {
+        cut_off_without_names()?
+        assert shown(said_by() { => try backup_state("/backups") }?).contains(STATE_BEFORE)
+    }
+}
+
+test "third: status tells that a part of a route is not served" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Net.Live, Nameless, Log.Files("/data"), Hub.Live, Keeper.Live(PLACE.folders), Certificates.Folder("/certificates"), Manage.Server(PLACE) } {
+        prepare()?
+        std.sys.write_text("/data/gateway.yaml", names_text("*.home.example"))?
+        std.sys.write_text("/routes/photos.yaml", from_file("photos", "photos.home.example", 2342))?
+        Keeper.refresh()
+        Keeper.use_cluster(lists_serving("photos.home.example\",\"other.home.example", "")?)?
+        assert asked("routes", "").contains("A part of it is not served")
+        // Not only the name: a service that does not answer would bring it into the answer too.
+        assert asked("status", "").contains("A part of")
+    }
+}
+
+test "third: undo does not take names from the cluster without a word" {
+    let wrong: Vec<str> = []
+    for name in ["*.home.example", "photos.home.example"] { for fit in ["", "\"path\":{\"value\":\"/api\"}"] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Net.Live, Nameless, Log.Files("/data"), Hub.Live, Keeper.Live(PLACE.folders), Certificates.Folder("/certificates"), Manage.Server(PLACE) } {
+            prepare()?
+            std.sys.write_text("/data/gateway.yaml", names_text("*.home.example"))?
+            Keeper.refresh()
+            assert agent("expose", exposing(name, "192.0.2.5:80"))?.ok
+            assert agent("undo", "{\"number\":1}")?.ok
+            Keeper.use_cluster(lists_serving("photos.home.example", fit)?)?
+            assert places().contains("10.42.0.66")
+            // This brings the route of the file back.
+            let preview = as_user(1000, "undo", "{\"number\":2}", "")?
+            let _ = agent("undo", "{\"number\":2}")?
+            if !places().contains("10.42.0.66") && !shown(preview).contains("web/r") && !shown(preview).contains("10.42.0.66") { wrong.push("$name $fit: ${shown(preview)}") }
+        }
+    } }
+    assert std.text.join(wrong, " | ") == ""
+}
+
+test "third: a file that the owner adds or removes by hand moves the names both ways" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Net.Live, Nameless, Log.Files("/data"), Hub.Live, Keeper.Live(PLACE.folders), Certificates.Folder("/certificates"), Manage.Server(PLACE) } {
+        prepare()?
+        std.sys.write_text("/data/gateway.yaml", names_text("*.home.example"))?
+        Keeper.refresh()
+        Keeper.use_cluster(lists_serving("photos.home.example", "")?)?
+        assert places() == "http://photos.home.example>10.42.0.66:80"
+        std.sys.write_text("/routes/all.yaml", from_file("all", "*.home.example", 2342))?
+        Keeper.refresh()
+        assert places().contains("*.home.example") && !places().contains("10.42.0.66")
+        assert asked("status", "").contains("web/r") && (std.sys.Fs.read_text("/data/events.log") ?? "").contains("NameUsedByFile")
+        std.sys.Fs.remove("/routes/all.yaml")?
+        Keeper.refresh()
+        assert places() == "http://photos.home.example>10.42.0.66:80"
+    }
+}
+
+test "third: the names of a file stay away from the cluster on every port and kind" {
+    for (file, other) in [("photos.home.example", "photos.home.example"), ("*.home.example", "photos.home.example"), ("*.home.example", "*.photos.home.example")] {
+        let files = World { source: .Files }
+        read_objects(mut files, HOME)?
+        let boundary = boundary_of(files.gateways)
+        read_objects(mut files, from_file("photos", file, 2342))?
+        let c = lists_of([CLASSES, list_text("Gateway", gateway_with("web", "home", "{\"name\":\"t\",\"port\":443,\"protocol\":\"TLS\",\"tls\":{\"mode\":\"Passthrough\"}}")), list_text("TLSRoute", route_with("web", "r", "web", other, "")), list_text("Service", photos_in("web")), list_text("EndpointSlice", slice_to("web", "10.42.0.66", 80))])?
+        let t = build_table(boundary, [move files, cluster_world(c, [])?])
+        for name in ["photos.home.example", "a.photos.home.example"] {
+            if !fits_host(file, name) { continue }
+            assert find_entry(t, Ask { port: 443, protocol: .Tls, host: name.clone() }).is_none()
+        }
+        assert t.verdicts.any({ v => v.source == .Cluster && v.accepted == "NameUsedByFile" })
+    }
+}

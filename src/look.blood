@@ -103,7 +103,7 @@ fn fault_report(code: str, about: str, cause: str, move next: Step) -> FaultRepo
 fn known_faults(place: Place, k: Known) -> Vec<FaultReport> needs { Hub, Certificates, Log, std.sys.Fs, std.sys.Clock } {
     let found: Vec<FaultReport> = []
     if k.boundary_fault != "" { found.push(fault_report("BOUNDARY_DAMAGED", "${place.folders.data}/gateway.yaml", k.boundary_fault, Step { action: "repair this file, or remove it and use sudo nekyia allow NAME", needs: "owner" })) }
-    if std.sys.Fs.exists(UNFINISHED) ?? false { found.push(fault_report("CHANGE_CUT_OFF", STATE_BEFORE, "An upgrade, rollback or restore has not ended. The names and routes from before it are safe there", Step { action: "if names or routes are missing now, sudo nekyia restore $STATE_BEFORE", needs: "owner" })) }
+    if std.sys.Fs.exists(UNFINISHED) ?? false { found.push(fault_report("CHANGE_CUT_OFF", good_copy(), "An upgrade, rollback or restore has not ended. The names and routes from before it are safe there", Step { action: "if names or routes are missing now, sudo nekyia restore ${good_copy()}", needs: "owner" })) }
     for f in k.faults {
         let made = is_made(place, f.path)
         let cause = "${if f.at == "" { "" } else { "${f.at}: " }}${f.why}. ${if f.kept { "The last working version is still served" } else { "Nothing of it is served" }}"
@@ -121,6 +121,9 @@ fn known_faults(place: Place, k: Known) -> Vec<FaultReport> needs { Hub, Certifi
             let name = if v.outside.is_empty() { "NAME" } else { v.outside[0].split(":")[0].clone() }
             found.push(fault_report("OUTSIDE_BOUNDARY", about, outside_text(v), Step { action: "sudo nekyia allow ${shell_word(name)}", needs: "owner" }))
         } else { found.push(fault_report("ROUTE_REFUSED", about, refusal_text(v), Step { action: "repair the route", needs: if v.source == .Cluster { "operate" } else { "owner" } })) }
+    }
+    for v in k.table.verdicts {
+        if v.accepted == "Accepted" && v.left_out_why != "" { found.push(fault_report("ROUTE_REFUSED", "${v.route.space}/${v.route.name}", "A part of it is not served. ${reason_text(v.left_out_why)}", Step { action: "take the names out of the route that it cannot have", needs: "operate" })) }
     }
     let silent = Hub.silent()
     for s in k.table.served {
@@ -161,7 +164,7 @@ fn refusal_text(v: Verdict) -> str {
 fn reason_text(reason: str) -> str {
     match reason {
         "NameUsedByFile" => "A route from a file on the server has this name, or a pattern that it fits, and it goes before the cluster",
-        "TooManyMatches" => "The routes of its namespace together have more than $MAX_SPACE_ENTRIES names and matches, or those of the whole cluster more than $MAX_CLUSTER_ENTRIES",
+        "TooManyMatches" => "The routes of its namespace together have more than $MAX_SPACE_ENTRIES names and matches, with the addresses of their services, or those of the whole cluster more than $MAX_CLUSTER_ENTRIES",
         _ => reason.clone(),
     }
 }
