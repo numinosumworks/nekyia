@@ -53,6 +53,9 @@ jobs:
           blood --version
           clang --version
       - run: blood build nekyia.main --opt z -o target/nekyia
+      - run: python3 tools/reuse-test.py target/nekyia
+      - run: python3 tools/review-reuse.py target/nekyia
+      - run: sudo python3 tools/lost-test.py target/nekyia
       - name: Get the program that makes the requests
         env:
           OHA: ${{ matrix.oha }}
