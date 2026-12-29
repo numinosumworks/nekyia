@@ -1,0 +1,80 @@
+namespace nekyia
+
+// Written for the fourth look at steps 6 and 7 by the reviewer, who did not write the repairs. What was
+// found is in docs/reviews/cluster-and-install.md. A test that fails here shows a fault that is not
+// repaired yet. The helpers are in the other tests of the review.
+
+fn has_photos(folder: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists("$folder/photos.yaml") ?? false }
+
+test "fourth: after route files were lost, the next change still says where they are" {
+    let wrong: Vec<str> = []
+    for limit in 0..50 {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live } {
+            at_home()?
+            backup_with("0.1.0")?
+            for folder in [ROUTES, "/backups/one/routes"] {
+                std.sys.Fs.make_dir_all(folder)?
+                std.sys.write_text("$folder/photos.yaml", "x")?
+            }
+            // The power fails during a restore. The names are there, and perhaps the route files are not.
+            provide { Dying(limit) } { let _ = twice() { c => try restore_state("/backups/one", c) }? }
+            if !has_photos(ROUTES) { provide { Machine([]) } {
+                assert std.sys.Fs.exists(UNFINISHED)? && has_photos("${good_copy()}/routes")
+                let answer = twice() { c => try rollback_program(c) }?
+                let is_told = std.sys.Fs.exists(UNFINISHED)? && has_photos("${good_copy()}/routes")
+                if !has_photos(ROUTES) && !is_told { wrong.push("after $limit: ${answer.cause}") }
+            } }
+        }
+    }
+    assert std.text.join(wrong, " | ") == ""
+}
+
+test "fourth: allowing one name again does not hide where the others are" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, Machine([]) } {
+        cut_off_without_names()?
+        // What `sudo nekyia allow new.example` writes.
+        std.sys.write_text("$DATA/gateway.yaml", names_text("new.example"))?
+        let answer = twice() { c => try rollback_program(c) }?
+        assert std.sys.Fs.exists(UNFINISHED)? && has_home("${good_copy()}/data") || answer.cause.contains("$STATE_BEFORE-")
+    }
+}
+
+test "fourth: explain names the route in a file that keeps a name and is not served" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Net.Live, Nameless, Log.Files("/data"), Hub.Live, Keeper.Live(PLACE.folders), Certificates.Folder("/certificates"), Manage.Server(PLACE) } {
+        prepare()?
+        std.sys.write_text("/data/gateway.yaml", names_text("*.home.example"))?
+        std.sys.write_text("/routes/photos.yaml", from_file("photos", "photos.home.example", 2342).replace("rules: [{", "rules: [{filters: [{type: RequestMirror}], "))?
+        Keeper.refresh()
+        Keeper.use_cluster(lists_serving("*.home.example", "")?)?
+        // The cluster has the pattern, and not this name.
+        assert places().contains("*.home.example")
+        let said = asked("explain", "{\"about\":\"photos.home.example\"}")
+        assert !said.contains("10.42.0.66")
+        assert said.contains("/photos\"")
+    }
+}
+
+test "fourth: status and routes tell that a name of a served route is not allowed" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Net.Live, Nameless, Log.Files("/data"), Hub.Live, Keeper.Live(PLACE.folders), Certificates.Folder("/certificates"), Manage.Server(PLACE) } {
+        prepare()?
+        std.sys.write_text("/data/gateway.yaml", names_text("*.home.example"))?
+        Keeper.refresh()
+        Keeper.use_cluster(lists_serving("photos.home.example\",\"photos.other.example", "")?)?
+        assert places() == "http://photos.home.example>10.42.0.66:80"
+        assert asked("routes", "").contains("photos.other.example")
+        assert asked("status", "").contains("photos.other.example")
+    }
+}
+
+test "fourth: a route in a file keeps its name whatever is wrong with it" {
+    for (from, to) in [("rules: [{", "rules: [{filters: [{type: RequestMirror}], "), ("parentRefs: [{name: nekyia", "parentRefs: [{name: another"), ("photos.home.example", "PHOTOS.home.example")] {
+        let files = World { source: .Files }
+        read_objects(mut files, HOME)?
+        let boundary = boundary_of(files.gateways)
+        let text = from_file("photos", "photos.home.example", 2342)
+        assert text.contains(from)
+        if (try read_objects(mut files, text.replace(from, to))) is .Err(_) { continue }
+        let t = build_table(boundary, [move files, cluster_world(lists_serving("photos.home.example", "")?, [])?])
+        assert !goes_to(t, "photos.home.example").contains("10.42.0.66")
+    }
+}
