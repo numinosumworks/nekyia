@@ -4,6 +4,8 @@ Package {
     entry: "nekyia.main"
     toolchain: "0.0.26"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    // Only for `notice_loss` in src/traffic.blood. Decision 0007 gives the reason.
+    ffi: Ffi {}
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http.tls", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
