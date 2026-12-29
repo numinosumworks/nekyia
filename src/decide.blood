@@ -19,7 +19,7 @@ pub struct Ask {
 priv fn find_entry(table: Table, ask: Ask) -> Option<u64> {
     // A name in a file belongs to its route on every port and path, and so does every name that its
     // pattern stands for.
-    let is_owned = table.entries.any { e => table.served[e.served].source == .Files && fits_host(e.host, ask.host) }
+    let is_owned = table.owned.any({ o => fits_host(o, ask.host) }) || table.entries.any { e => table.served[e.served].source == .Files && fits_host(e.host, ask.host) }
     for i in 0..table.entries.len() {
         let e = table.entries[i]
         if is_owned && table.served[e.served].source == .Cluster { continue }
