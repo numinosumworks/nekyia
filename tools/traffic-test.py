@@ -70,6 +70,10 @@ def service(sock):
             while True:
                 body, rest = read_frame(sock, rest)
                 sock.sendall(frame(body, False))
+        elif path == b"/refuse":
+            # Takes a part of an upload, refuses the rest and closes, as many services do.
+            exactly(sock, 300_000, rest)
+            sock.sendall(b"HTTP/1.1 413 Too Large\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbig")
         elif path.startswith(b"/slow"):
             sock.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
             for i in range(4):
@@ -468,6 +472,20 @@ def many(kind):
         except OSError: good = False
         if not good: return i
     return 60
+def refused():
+    with socket.create_connection(("127.0.0.1", WEB), 5) as s:
+        s.settimeout(5)
+        try:
+            s.sendall(b"POST /refuse HTTP/1.1\r\nHost: app.home.example\r\nContent-Length: 3000000\r\n\r\n")
+            for _ in range(60): s.sendall(PIECE[:50_000])
+        except OSError: pass  # Nekyia may stop reading after the answer.
+        try: return s.recv(65536).startswith(b"HTTP/1.1 413")
+        except OSError: return False
+
+
+# On a Mac, a reset throws away what was not read yet, so not every answer has to arrive.
+arrived = sum(refused() for _ in range(60))
+check("the answer to a refused upload arrives", arrived >= (60 if sys.platform == "linux" else 48), f"{arrived} of 60")
 check("60 uploads after each other", (done := many("up")) == 60, done)
 check("60 downloads after each other", (done := many("down")) == 60, done)
 ws.join()

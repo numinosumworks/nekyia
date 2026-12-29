@@ -26,6 +26,8 @@ linear struct End {
     told: bool = false,
     /// Everything that had arrived was read. The system says when there is more.
     drained: bool = false,
+    /// Sending failed once. Nothing more goes there, so that it never gets data with a hole in it.
+    broken: bool = false,
 }
 
 /// The encryption between the visitor and Nekyia.
@@ -239,6 +241,7 @@ priv fn put_fd(mut end: End, move fd: std.os.Fd) needs { std.sys.Net } {
     end.watched = 0
     end.told = false
     end.drained = false
+    end.broken = false
 }
 
 priv fn close_end(mut poll: std.sys.Poller, mut end: End) needs { std.sys.Net, std.sys.Poll } {
@@ -250,6 +253,7 @@ priv fn close_end(mut poll: std.sys.Poller, mut end: End) needs { std.sys.Net, s
     end.watched = 0
     end.told = false
     end.drained = false
+    end.broken = false
 }
 
 priv fn hang_up(mut poll: std.sys.Poller, mut c: Conn) needs { std.sys.Net, std.sys.Poll } {
@@ -381,7 +385,18 @@ priv fn move_bytes(mut poll: std.sys.Poller, mut c: Conn) -> u64 needs { Gate, C
         done += 1
         if c.connecting { return 0 }
     }
-    done += send_end(c.service, mut c.flow.to_service, mut c.flow.service_ended)
+    if c.service.broken {
+        c.flow.to_service.clear()
+    } else {
+        let failed = false
+        done += send_end(c.service, mut c.flow.to_service, mut failed)
+        if failed {
+            c.service.broken = true
+            // Its answer can already be here. Reading it also finds the end.
+            c.service.drained = false
+            done += 1
+        }
+    }
     let gone = false
     if c.lock is .Off && c.wire_out.len() == 0 {
         done += send_end(c.client, mut c.flow.to_client, mut gone)
