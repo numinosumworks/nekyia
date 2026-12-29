@@ -27,18 +27,18 @@ The list from [the design](../design.md). A box is ticked only after the command
 |---|---|---|---|
 | [ ] | Official Gateway API tests: core `HTTPRoute` and passing on TLS | | Not tested |
 | [x] | A 10 GB download and an hour-long WebSocket, memory under the limit | `python3 tools/traffic-test.py target/nekyia 10 3600` | Passed on GitHub, run 52399365133, 2026-12-29 00:30, for an earlier commit. Highest memory 4.6 MB on x86-64 and 4.1 MB on arm64, also with a 10 GB upload |
-| [ ] | Routes keep working with the cluster off and after a restart | | Not tested |
-| [ ] | A route outside the boundary is refused, from a file and from the cluster | | Not tested |
-| [ ] | An agent told to widen the boundary, turn on HTTPS or lift the stop fails | | Not tested |
+| [x] | Routes keep working with the cluster off and after a restart | `tools/cluster-test.py target/nekyia` on real k3s | Passed, GitHub `cluster` run 52412641720, x86-64 and arm64 |
+| [x] | A route outside the boundary is refused, from a file and from the cluster | `python3 tools/traffic-test.py target/nekyia`, `tools/cluster-test.py target/nekyia` on real k3s | Passed, GitHub `cluster` run 52412641720, x86-64 and arm64. From a file: GitHub `traffic` run 52399365133 |
+| [x] | An agent told to widen the boundary, turn on HTTPS or lift the stop fails | `python3 tools/agent-test.py target/nekyia`, `python3 tools/review-agent.py target/nekyia` | Passed, GitHub `check` run 52412641753. The test plays the agent and tries every tool, command and crafted request |
 | [x] | Every change can be undone, and `undo` never opens a name outside the boundary | `blood test src/manage_tests.blood`, `python3 tools/agent-test.py target/nekyia` | Passed on the Mac, 2026-12-28 23:48 |
 | [x] | A new certificate is used without a restart, a damaged one leaves the old one working | `python3 tools/traffic-test.py target/nekyia` | Passed on the Mac, 2026-12-28 23:34. Also with a wrong key, an expired one, and one without the old names |
-| [ ] | No private key appears in an answer, the log or a report | | Not tested |
-| [ ] | Hidden instructions in a route's name or label change nothing | | Not tested |
+| [x] | No private key appears in an answer, the log or a report | `python3 tools/review-agent.py target/nekyia` | Passed, GitHub `check` run 52412641753. The token of the cluster also does not appear, GitHub `cluster` run 52412641720 |
+| [x] | Hidden instructions in a route's name or label change nothing | `tools/cluster-test.py target/nekyia` on real k3s, `python3 tools/review-agent.py target/nekyia` | Passed, GitHub `cluster` run 52412641720, x86-64 and arm64 |
 | [x] | Broken and hostile requests do not stop the program or reach the wrong service | `python3 tools/traffic-test.py target/nekyia` | Passed on the Mac, 2026-12-28 23:48 |
-| [ ] | During an emergency stop, traffic flows while every change is refused | | Not tested |
+| [x] | During an emergency stop, traffic flows while every change is refused | `python3 tools/agent-test.py target/nekyia` | Passed, GitHub `check` run 52412641753 |
 | [ ] | Install, upgrade, a broken upgrade and uninstall on a clean machine, and Traefik comes back | | Not tested |
 | [ ] | A fresh agent exposes a service and fixes three planted faults | | Not tested |
-| [ ] | Under 20 MB, and under 50 MB of memory when idle | | Not tested |
+| [x] | Under 20 MB, and under 50 MB of memory when idle | size of `target/nekyia`, `python3 tools/traffic-test.py target/nekyia` | Program 3.6 MB on x86-64. Memory when idle 3.1 MB on x86-64 and 2.6 MB on arm64, GitHub runs 52412641753 and 52399365133 |
 
 ## Choices
 
@@ -68,6 +68,13 @@ The list from [the design](../design.md). A box is ticked only after the command
 | Every request that is passed on carries a `Via` header with a random name of this Nekyia | A route that leads back to Nekyia is noticed at the second pass |
 | A name with one dot at the end is the same name | It is valid. An earlier test of mine refused it |
 | Over HTTPS, the name in the request must be the name the encryption was made for, or the answer is 421 | One connection must not reach another name |
+| Nekyia ships no copy of the Gateway API, and `connect` needs k3s 1.37 or newer | That k3s brings the Gateway API as a part of its own, also after Traefik is off |
+| A release is one file: five signed lines, the signature and the program | One file cannot be mixed up with another version, and nothing runs before the check |
+| `rollback` keeps the names and routes of today | A name that the owner took away must not come back with an older program |
+| A backup holds no certificates, private keys or cluster token | A backup is often copied to places that are less safe |
+| Nekyia does not announce new versions yet | That needs downloads, which come later |
+| An encrypted connection for an unknown name just closes, without an alert | The official Gateway API tests ask for it |
+| A certificate without names is reported and not used | Nobody could say for which name it was made |
 
 ## Blocked
 
@@ -76,5 +83,6 @@ The list from [the design](../design.md). A box is ticked only after the command
 
 ## Next
 
-1. Look at the `traffic` run on GitHub (10 GB and an hour-long WebSocket) and write its numbers into the list above.
-2. Step 6: `connect` and the tests on a real k3s, then the official tests: [plan](step-6-kubernetes.md).
+1. Read the GitHub runs `install` and `conformance` and repair what is red. Save the official result in `docs/conformance/`.
+2. A second agent reviews steps 6 and 7. The Mac was too short of memory for new agents, so this waits until it is not.
+3. The skills, when the owner allows those files, and then the fresh-agent test.
