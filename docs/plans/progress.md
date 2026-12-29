@@ -81,7 +81,7 @@ The list from [the design](../design.md). A box is ticked only after the command
 | An encrypted connection for an unknown name just closes, without an alert | The official Gateway API tests ask for it |
 | A certificate without names is reported and not used | Nobody could say for which name it was made |
 | The token in `connect --config FILE` is that of Nekyia's own account, from `docs/cluster-account.yaml`. Nekyia does not make the account with the rights of somebody else | The agreement says that each work has an account with only the rights it needs. An administrator's token would lie in Nekyia's data folder |
-| Nekyia reads and watches less often, which saves 5 to 8% processor time for a forwarded request on the Mac. Using connections to services again is left out | It is 2.6 to 2.9 times as fast, but two reviews each found a new problem. The owner decided on 2026-12-29 to keep it on the branch `perf/reuse-connections` for later |
+| Nekyia reads and watches less often, which saves about 3% processor time for a forwarded request on the Mac. On Linux arm64, in a container, no clear gain was measured. Using connections to services again is left out | It is 2.6 to 2.9 times as fast, but two reviews each found a new problem. The owner decided on 2026-12-29 to keep it on the branch `perf/reuse-connections` for later |
 
 ## Agreement between the works (L8)
 
