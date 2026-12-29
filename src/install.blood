@@ -367,6 +367,8 @@ fn uninstall_service(with_data: bool, confirm: str) -> str needs { std.sys.Proce
         if has_data {
             let _ = run_system("rm", ["-r", "-f", DATA, "/etc/nekyia"])?
             if has_user() { let _ = run_system("userdel", ["nekyia"])? }
+            // The group outlives its user while an agent is a member.
+            if (run_system("getent", ["group", "nekyia"]) ?? "") != "" { let _ = run_system("groupdel", ["nekyia"])? }
         }
     } }?
     done_answer(effects, warnings)
