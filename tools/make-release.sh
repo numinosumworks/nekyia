@@ -31,7 +31,7 @@ esac
 
 work=$(mktemp -d)
 trap 'rm -r "$work"' EXIT
-blood build nekyia.main --opt z -o "$work/nekyia"
+blood build nekyia.main -o "$work/nekyia"
 {
     echo "nekyia release 1"
     echo "version $version"
