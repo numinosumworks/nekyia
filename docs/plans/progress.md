@@ -60,6 +60,7 @@ The list from [the design](../design.md). A box is ticked only after the command
 | `expose` refuses a name that is only partly allowed, such as `*.example` when `*.home.example` is allowed | The owner decides about all of a name |
 | `allow`, `disallow` and `https` show first what they do and need `--confirm`. `resume` and `limit` work at once | A preview shows the owner which traffic changes. The other two change no traffic |
 | During the stop, the owner cannot use `allow` either, and must use `resume` first | The stop freezes every route, whoever asks |
+| During the stop, nothing is read from the cluster, also not the new address of a pod that restarted | The design refuses every change from the cluster during the stop. The price, found by reading the code and not by a test: such a service cannot be reached until `resume`, and if another pod got the old address, its requests can go there. Following only the addresses would repair that, but somebody with rights in the cluster could then send traffic elsewhere during a stop. **The owner should decide this** |
 | `doctor` names the user of a program that holds a port, not the program | Nekyia does not run as root, so the system does not tell it |
 | Nekyia asks the cluster every three seconds instead of watching it | Less code, it repairs itself, and a home cluster is small |
 | A route file without any object counts as damaged | A program that writes the file, or a power failure, can leave it empty. To take routes away, remove the file |
@@ -85,6 +86,6 @@ The list from [the design](../design.md). A box is ticked only after the command
 
 ## Next
 
-1. A second agent reviews steps 6 and 7. The Mac was too short of memory for new agents, so this waits until it is not.
+1. A second agent reviews steps 6 and 7. The Mac was too short of memory for new agents, so this waits until it is not. The author read `install.blood`, `release.blood`, `install.sh`, `connect.blood`, `cluster.blood`, `follow.blood` and most of `keeper.blood` again on 2026-12-29 at 05:40 and found only the limit of the emergency stop under "Choices". That is not a review by a second agent.
 2. The skills, when the owner allows those files. Then the test in `evals/fresh-agent.md`.
 3. After a change of the code, run everything again on GitHub. All six workflows passed on commit `8f82816`, and only documents changed after it. `traffic` takes 70 minutes and is cancelled by every push.
