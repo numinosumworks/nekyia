@@ -73,7 +73,7 @@ Written by the author of the code on 2026-12-29. No second agent has looked at t
 - **Repaired:** 4, 20a, 20b, 20c, 21 to 31. All 15 tests of the second look pass, and so do its private tests for 20b and 20c. The commands of 20a were repeated in a container and no longer do harm. `src/install_tests.blood` has new tests.
 - **3, changed only in words:** a `disallow` during the check of a new version is still undone when that version fails. The answer now says that it must be done again.
 - **22:** `doctor` and the next preview now say where the copy is, and `sudo nekyia restore /var/lib/nekyia-before` brings it back. Old copies are not removed by themselves while Nekyia stays installed.
-- **Open, for the owner:** 20d and 32, who owns a name that a file serves.
+- **20d and 32, decided by the owner:** a file keeps its names on every port, and a pattern in a file keeps every name that it stands for.
 - **Not changed:** 33, and what the first list names.
 
 The text below is from the reviewer and describes the code before these repairs.

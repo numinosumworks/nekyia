@@ -160,7 +160,7 @@ fn refusal_text(v: Verdict) -> str {
 /// Why a name that the owner allowed is not served.
 fn reason_text(reason: str) -> str {
     match reason {
-        "NameUsedByFile" => "A route from a file on the server has this name, and it goes before the cluster",
+        "NameUsedByFile" => "A route from a file on the server has this name, or a pattern that it fits, and it goes before the cluster",
         "TooManyMatches" => "The routes of its namespace together have more than $MAX_SPACE_ENTRIES names and matches, or those of the whole cluster more than $MAX_CLUSTER_ENTRIES",
         _ => reason.clone(),
     }

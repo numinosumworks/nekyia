@@ -58,7 +58,7 @@ When the owner first has to allow the name, the route does not exist yet: run `n
 | `SERVICE_UNREACHABLE` | Check whether the service runs and on which port (`ss -ltn`). Start it, or correct the route. When their ports differ, the start program or the settings of the service say which one is right |
 | `ROUTE_REFUSED`, `ROUTE_FILE_DAMAGED` | Read the cause, and repair the file or the object in the cluster. For a damaged file, the last working version stays in use |
 | `NO_ROUTE` | Look at `nekyia routes`, and use `expose` when the route is missing |
-| `ROUTE_CONFLICT` | Look at the other route first. It may be there on purpose. A name can have a route from a file or from the cluster, not both: the file goes first |
+| `ROUTE_CONFLICT` | Look at the other route first. It may be there on purpose. A name can have a route from a file or from the cluster, not both: the file goes first. A pattern such as `*.home.example` in a file keeps all its names |
 | `ROUTE_NOT_OWN` | Change the route where it was made: in its file or in the cluster |
 | `OUTSIDE_BOUNDARY`, `APPROVAL_NEEDED` | Give the owner the command in `next` |
 | `CHANGES_PAUSED` | The owner runs `sudo nekyia resume` |

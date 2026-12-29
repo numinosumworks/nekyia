@@ -73,21 +73,21 @@ pub struct Table {
 
 /// What the routes of the cluster cannot have, because a file has it or others need it.
 struct Room {
-    /// The names that have a route in a file.
-    owned: Set<str>,
+    /// The names and patterns that have a route in a file.
+    owned: Vec<str>,
     /// The number of entries for each namespace, and for all of them.
     spaces: Map<str, u64>,
     total: u64,
 }
 
 /// Makes the table from everything that was read. A name outside `boundary` never gets into it.
-/// Files go first: a name that the owner gave a route there belongs to it.
+/// Files go first: a name that the owner gave a route there belongs to it, also through a pattern.
 priv fn build_table(boundary: Vec<Allowed>, worlds: Vec<World>) -> Table {
     let table = Table {}
-    let room = Room { owned: Set.new(), spaces: Map.new(), total: 0 }
+    let room = Room { owned: [], spaces: Map.new(), total: 0 }
     for source in [Source.Files, .Cluster] {
         for world in worlds { if world.source == source { add_world(mut table, boundary, world, mut room) } }
-        if source == .Files { for e in table.entries { let _ = room.owned.insert(e.host.clone()) } }
+        if source == .Files { for e in table.entries { if !room.owned.contains(e.host) { room.owned.push(e.host.clone()) } } }
     }
     table.entries.sort_by { a, b => before(a, b) }
     table
@@ -166,7 +166,7 @@ priv fn attach(mut table: Table, boundary: Vec<Allowed>, world: World, route: Ro
             }
             if unsupported { continue }
             for host in allowed {
-                if world.source == .Cluster && room.owned.contains(host) {
+                if world.source == .Cluster && room.owned.any({ o => o == host || fits_host(o, host) }) {
                     leave_out(mut verdict, host, "NameUsedByFile")
                     continue
                 }

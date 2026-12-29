@@ -121,8 +121,8 @@ fn served_places(t: Table) -> Vec<(str, str)> {
 
 /// Whether `tls` takes all connections for the name of `https`, because they are passed on unopened.
 fn hides_https(tls_in: Table, tls: Entry, https_in: Table, https: Entry) -> bool {
-    // A name in a file goes before a pattern of the cluster, as in `find_entry`.
-    if tls_in.served[tls.served].source == .Cluster && https_in.served[https.served].source == .Files && host_rank(https.host) >= host_rank(tls.host) { return false }
+    // A name in a file goes before the cluster, as in `find_entry`.
+    if tls_in.served[tls.served].source == .Cluster && https_in.served[https.served].source == .Files { return false }
     tls.protocol == .Tls && https.protocol == .Https && tls.port == https.port && tls.address == https.address && (tls.host == https.host || fits_host(tls.host, https.host))
 }
 
@@ -195,8 +195,9 @@ fn plan_expose(place: Place, asked: ExposeArgs) -> Plan needs { Keeper, Hub, std
         fail conflict("$MADE/$id")
     }
     for e in known.table.entries {
-        // A route in a file takes the whole name, so it would silently end that of the cluster.
-        if e.host == args.name && known.table.served[e.served].source == .Cluster { fail conflict("${e.id.space}/${e.id.name}") }
+        // A route in a file takes the whole name, and all names of a pattern, so it would silently end
+        // those of the cluster.
+        if (e.host == args.name || fits_host(args.name, e.host)) && known.table.served[e.served].source == .Cluster { fail conflict("${e.id.space}/${e.id.name}") }
         if e.host == args.name && (e.protocol == .Tls) == args.passthrough && (args.passthrough || !e.fit.exact && without_slash(e.fit.path) == args.path && e.fit.method == "" && e.fit.headers.is_empty() && e.fit.query.is_empty()) { fail conflict("${e.id.space}/${e.id.name}") }
     }
     let writes: Vec<FileWrite> = [write]
@@ -214,7 +215,7 @@ fn plan_expose(place: Place, asked: ExposeArgs) -> Plan needs { Keeper, Hub, std
         if before is .Some(b) { effects.lines.push("Until now, ${entry_place(e)} went to ${served_to(known.table.served[known.table.entries[b].served])}, because of the route ${known.table.entries[b].id.space}/${known.table.entries[b].id.name}") }
     }
     // The name belongs to the file from now on, on every port and path.
-    if !known.table.entries.any({ e => e.host == args.name }) {
+    if !known.table.entries.any({ e => known.table.served[e.served].source == .Files && fits_host(e.host, args.name) }) {
         let wider = known.table.entries.find_index({ e => known.table.served[e.served].source == .Cluster && fits_host(e.host, args.name) })
         if wider is .Some(i) {
             let e = known.table.entries[i].clone()

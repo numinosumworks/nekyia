@@ -19,9 +19,12 @@ fn file_and_cluster(host: str, other: str, fit: str) -> Table fails { std.json.B
 test "a name in a file belongs to its route, also when the cluster asks for less of it" {
     for fit in ["", "\"method\":\"GET\"", "\"path\":{\"type\":\"Exact\",\"value\":\"/\"}"] {
         for other in ["photos.home.example", "*.home.example"] { assert goes_to(file_and_cluster("photos.home.example", other, fit)?, "photos.home.example").contains("2342") }
-        // The same pattern is the same name, and an exact name goes before a pattern.
-        assert goes_to(file_and_cluster("*.home.example", "*.home.example", fit)?, "a.home.example").contains("2342")
-        assert goes_to(file_and_cluster("*.home.example", "a.home.example", fit)?, "a.home.example").contains("10.42.0.66")
+        // A pattern in a file keeps every name that it stands for.
+        for other in ["*.home.example", "a.home.example", "*.a.home.example"] {
+            let t = file_and_cluster("*.home.example", other, fit)?
+            for name in ["a.home.example", "b.a.home.example"] { assert goes_to(t, name).contains("2342") }
+            assert t.verdicts.any({ v => v.source == .Cluster && v.accepted == "NameUsedByFile" })
+        }
     }
     let t = file_and_cluster("photos.home.example", "photos.home.example", "")?
     assert t.verdicts.any({ v => v.source == .Cluster && v.accepted == "NameUsedByFile" })
@@ -163,4 +166,15 @@ test "one namespace cannot take the room of another, and the older routes stay" 
     assert goes_to(t, "good.home.example").contains("10.42.0.7")
     let late = t.verdicts.filter { v => v.accepted == "TooManyMatches" }
     assert late.len() == 1 && late[0].route.name == "a"
+}
+
+test "expose refuses a pattern that would take names from the cluster" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Net.Live, Nameless, Log.Files("/data"), Hub.Live, Keeper.Live(PLACE.folders), Certificates.Folder("/certificates"), Manage.Server(PLACE) } {
+        prepare()?
+        std.sys.write_text("/data/gateway.yaml", boundary_text(Id { space: "default", name: "nekyia" }, [new_listener(.Http, "*.home.example", 80)]))?
+        Keeper.refresh()
+        Keeper.use_cluster(lists_serving("photos.home.example", "")?)?
+        assert agent("expose", exposing("*.home.example", "192.0.2.5:80"))?.code == "ROUTE_CONFLICT"
+        assert places() == "http://photos.home.example>10.42.0.66:80"
+    }
 }
