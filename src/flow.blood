@@ -158,8 +158,6 @@ priv fn opened_flow(mut f: Flow) {
 /// Nekyia cannot open the encryption, because it has no certificate for the name.
 priv fn not_opened(mut f: Flow) needs { Gate } {
     let _ = Gate.save_fault(f.name, "", "", Fault { status: 0, code: "CERTIFICATE_INVALID", cause: "There is no certificate in use for this name" })
-    // This says in the language of encrypted connections that the name does not exist here.
-    f.to_client.push_bytes(b"\x15\x03\x03\x00\x02\x02\x70")
     f.stage = .Last
 }
 

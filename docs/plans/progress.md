@@ -15,8 +15,8 @@ Read [the assignment](first-version.md) first, then continue from "Next".
 | 3 | Traffic | done, [reviewed](../reviews/traffic.md) |
 | 4 | Encryption | done, [reviewed](../reviews/traffic.md) |
 | 5 | Agent interface | done, [reviewed](../reviews/agent.md) |
-| 6 | Kubernetes | busy: `connect` works on a real k3s, 44 of 50 official tests passed in the first full run, repairs are being tested |
-| 7 | Install, upgrade, rollback, uninstall | busy: written, not tested yet |
+| 6 | Kubernetes | busy: `connect` works on a real k3s, 47 of 50 official tests passed in the second full run, the other three pass alone after a repair, a full run follows |
+| 7 | Install, upgrade, rollback, uninstall | busy: on Debian 12 everything passed on GitHub except that uninstalling left the group behind, which is repaired. The other systems follow |
 | 8 | Operator skill, documents and the full list | busy: `docs/tools.md` is made from the program, the skills are blocked |
 
 ## Testing and when it is done
