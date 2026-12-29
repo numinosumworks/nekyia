@@ -22,8 +22,17 @@ fn read_access(data: str) -> Option<ClusterAccess> needs { std.sys.Fs } {
 
 /// Checks what `connect` was given. Requests with the token must be encrypted.
 fn is_usable(a: ClusterAccess) -> bool {
-    a.server.starts_with("https://") && !a.server[8..].contains("/") && a.server.len() < 300 && a.ca.starts_with("-----BEGIN CERTIFICATE-----") && a.ca.len() < 65536
+    a.server.starts_with("https://") && is_plain_server(a.server[8..]) && a.server.len() < 300 && a.ca.starts_with("-----BEGIN CERTIFICATE-----") && a.ca.len() < 65536
         && a.token != "" && a.token.len() < 16384 && (a.address == "" || (try std.sys.IpAddr.parse(a.address)).is_ok())
+}
+
+/// Whether `text` is only a name or address, with or without a port.
+fn is_plain_server(text: str) -> bool {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '-' || c == ':' || c == '[' || c == ']') { return false }
+    }
+    text.len() > 0
 }
 
 fn plan_connect(data: str, access: ClusterAccess) -> Plan needs { std.sys.Fs } {

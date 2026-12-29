@@ -57,33 +57,55 @@ pub struct Verdict {
     listeners: Vec<str>,
 }
 
-pub struct Table { entries: Vec<Entry> = [], served: Vec<Served> = [], verdicts: Vec<Verdict> = [] }
+pub struct Table {
+    entries: Vec<Entry> = [],
+    served: Vec<Served> = [],
+    verdicts: Vec<Verdict> = [],
+    /// How many entries come from files.
+    from_files: u64 = 0,
+}
 
 /// Makes the table from everything that was read. A name outside `boundary` never gets into it.
+/// Files go first: a name that the owner gave a route there belongs to it.
 priv fn build_table(boundary: Vec<Allowed>, worlds: Vec<World>) -> Table {
     let table = Table {}
-    for world in worlds {
-        for route in world.routes {
-            let rules: Vec<u64> = []
-            let resolved: str = "ResolvedRefs"
-            for rule in route.rules {
-                let choices: Vec<Choice> = []
-                for b in rule.backends {
-                    let choice = resolve(world, route, b)
-                    if choice.fault.len() > 0 && resolved == "ResolvedRefs" { resolved = choice.fault.clone() }
-                    choices.push(move choice)
-                }
-                rules.push(table.served.len())
-                table.served.push(Served { source: world.source, route: route.meta.id.clone(), request: rule.request.clone(), answer: rule.answer.clone(), redirect: rule.redirect.clone(), choices })
-            }
-            for parent in route.parents { attach(mut table, boundary, world, route, parent, rules, resolved) }
+    let owned: Set<str> = Set.new()
+    for source in [Source.Files, .Cluster] {
+        for world in worlds { if world.source == source { add_world(mut table, boundary, world, owned) } }
+        if source == .Files {
+            table.from_files = table.entries.len()
+            for e in table.entries { let _ = owned.insert(e.host.clone()) }
         }
     }
     table.entries.sort_by { a, b => before(a, b) }
     table
 }
 
-priv fn attach(mut table: Table, boundary: Vec<Allowed>, world: World, route: Route, parent: Parent, rules: Vec<u64>, resolved: str) {
+/// The most entries that the routes of a cluster can have together, so that they cannot fill the memory.
+const MAX_CLUSTER_ENTRIES: u64 = 4096
+
+priv fn add_world(mut table: Table, boundary: Vec<Allowed>, world: World, owned: Set<str>) {
+    for route in world.routes {
+        let rules: Vec<u64> = []
+        let resolved: str = "ResolvedRefs"
+        for rule in route.rules {
+            let choices: Vec<Choice> = []
+            for b in rule.backends {
+                let choice = resolve(world, route, b)
+                if choice.fault.len() > 0 && resolved == "ResolvedRefs" { resolved = choice.fault.clone() }
+                choices.push(move choice)
+            }
+            rules.push(table.served.len())
+            table.served.push(Served { source: world.source, route: route.meta.id.clone(), request: rule.request.clone(), answer: rule.answer.clone(), redirect: rule.redirect.clone(), choices })
+        }
+        let seen: Set<str> = Set.new()
+        for parent in route.parents { attach(mut table, boundary, world, route, parent, rules, resolved, owned, mut seen) }
+    }
+}
+
+/// Adds the route to the table for one of its parents. `seen` holds the names that it has already,
+/// because many listeners can lead to the same one.
+priv fn attach(mut table: Table, boundary: Vec<Allowed>, world: World, route: Route, parent: Parent, rules: Vec<u64>, resolved: str, owned: Set<str>, mut seen: Set<str>) {
     let wanted = Id { space: if parent.ref.space.len() > 0 { parent.ref.space.clone() } else { route.meta.id.space.clone() }, name: parent.ref.name.clone() }
     let verdict = Verdict { source: world.source, tls: route.tls, route: route.meta.id.clone(), generation: route.meta.generation, parent: parent.clone(), gateway: wanted.clone(), accepted: "Accepted", resolved: resolved.clone(), hosts: [], outside: [], listeners: [] }
     let .Some(gateway) = own_gateway(world, parent.ref, wanted) else {
@@ -97,6 +119,10 @@ priv fn attach(mut table: Table, boundary: Vec<Allowed>, world: World, route: Ro
     // How far the best listener got: 0 no listener, 1 not allowed, 2 no common name, 3 fits.
     let reached: u64 = 0
     let unsupported = route.rules.any({ r => r.unsupported.len() > 0 })
+    let matches: u64 = 0
+    for r in route.rules { matches += r.matches.len() }
+    // Why a name inside the boundary is not served.
+    let refused: str = ""
     for l in gateway.listeners {
         if parent.section.len() > 0 && parent.section != l.name { continue }
         if parent.port is .Some(port) && port != l.port { continue }
@@ -115,7 +141,17 @@ priv fn attach(mut table: Table, boundary: Vec<Allowed>, world: World, route: Ro
             if allowed.is_empty() { verdict.outside.push("${if name.len() == 0 { "*" } else { name.clone() }}:${l.port}") }
             if unsupported { continue }
             for host in allowed {
+                if world.source == .Cluster && owned.contains(host) {
+                    refused = "NameUsedByFile"
+                    continue
+                }
+                let key = "${first_address(gateway)}|${l.port}|${protocol_text(protocol)}|$host"
+                if !seen.contains(key) && world.source == .Cluster && table.entries.len() + matches > MAX_CLUSTER_ENTRIES + table.from_files {
+                    refused = "TooManyMatches"
+                    continue
+                }
                 if !verdict.hosts.contains(host) { verdict.hosts.push(host.clone()) }
+                if !seen.insert(key) { continue }
                 for i in 0..route.rules.len() {
                     for fit in route.rules[i].matches {
                         table.entries.push(Entry { address: first_address(gateway), port: l.port, protocol, host: host.clone(), fit: fit.clone(), created: route.meta.created.clone(), id: route.meta.id.clone(), served: rules[i] })
@@ -134,9 +170,11 @@ priv fn attach(mut table: Table, boundary: Vec<Allowed>, world: World, route: Ro
             verdict.outside = route.hosts.clone()
         }
     }
-    if reached == 3 && verdict.hosts.is_empty() { verdict.accepted = if unsupported { "UnsupportedValue" } else { "OutsideBoundary" } }
+    if reached == 3 && verdict.hosts.is_empty() { verdict.accepted = if unsupported { "UnsupportedValue" } else if refused != "" { refused.clone() } else { "OutsideBoundary" } }
     table.verdicts.push(move verdict)
 }
+
+priv fn protocol_text(p: Protocol) -> str { match p { .Http => "http", .Https => "https", .Tls => "tls" } }
 
 priv fn first_address(g: Gateway) -> str { if g.addresses.len() > 0 { g.addresses[0].clone() } else { "" } }
 

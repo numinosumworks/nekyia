@@ -1,6 +1,6 @@
 # Brief for the review of steps 6 and 7
 
-Not done yet. Give this text to a new agent that did not write the code.
+Done on 2026-12-29, see [the result](../reviews/cluster-and-install.md). This was the text for the agent.
 
 Review steps 6 (Kubernetes) and 7 (install, upgrade, rollback, uninstall) of Nekyia. You did not write this code. Nobody answers questions: never ask, decide yourself and write it down.
 

@@ -17,7 +17,15 @@ pub struct Ask {
 
 /// The first entry of the table that fits, or `.None` when no route does.
 priv fn find_entry(table: Table, ask: Ask) -> Option<u64> {
-    for i in 0..table.entries.len() { if fits(table.entries[i], ask) { return .Some(i) } }
+    // A name in a file belongs to its route on every port and path. Only a more exact name of the
+    // cluster goes before it.
+    let owned: Option<u64> = .None
+    for e in table.entries { if table.served[e.served].source == .Files && fits_host(e.host, ask.host) { owned = .Some(std.num.max(owned ?? 0, host_rank(e.host))) } }
+    for i in 0..table.entries.len() {
+        let e = table.entries[i]
+        if table.served[e.served].source == .Cluster && owned is .Some(rank) && rank >= host_rank(e.host) { continue }
+        if fits(e, ask) { return .Some(i) }
+    }
     .None
 }
 

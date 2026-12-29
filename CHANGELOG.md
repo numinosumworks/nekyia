@@ -7,7 +7,7 @@ What changed in each release, for the people and agents who use Nekyia. Versions
 The first version. For home networks only: Nekyia must not face the internet.
 
 - **Routes:** sends web traffic to services by name, path and header, with WebSockets and long streams. It can also pass encrypted connections on unopened.
-- **Sources:** reads Gateway API files, and k3s 1.37 or newer on the same server. The last working routes stay in use when the cluster is away.
+- **Sources:** reads Gateway API files, and k3s 1.37 or newer on the same server. The last working routes stay in use when the cluster is away. A name with a route in a file belongs to that file, and the cluster cannot take it.
 - **The boundary:** serves only names that the owner allowed with `sudo nekyia allow`, whatever the source of the route.
 - **For agents:** nine tools, as commands with `--json` and over MCP with `nekyia mcp`. Changes show a preview first and can be undone. An agent can make 10 changes an hour, unless the owner sets another number.
 - **Emergency stop:** `nekyia pause` stops every change while traffic continues. Only the owner can lift it.

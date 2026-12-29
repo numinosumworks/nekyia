@@ -151,6 +151,8 @@ fn refusal_text(v: Verdict) -> str {
         "NoMatchingParent" => "Its parentRefs name the Gateway ${v.gateway.space}/${v.gateway.name}, and Nekyia has no such Gateway, or not with that listener. For a route in a file it is default/nekyia, unless the owner chose another name in gateway.yaml",
         "NotAllowedByListeners" => "The listener does not take routes of this kind or from this namespace",
         "NoMatchingListenerHostname" => "No listener has one of its names",
+        "NameUsedByFile" => "A route from a file on the server has this name, and it goes before the cluster",
+        "TooManyMatches" => "The routes of the cluster together have more than $MAX_CLUSTER_ENTRIES names and matches",
         "UnsupportedValue" => "It asks for something that Nekyia cannot do",
         _ => v.accepted.clone(),
     }

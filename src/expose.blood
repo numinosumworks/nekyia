@@ -193,6 +193,8 @@ fn plan_expose(place: Place, asked: ExposeArgs) -> Plan needs { Keeper, Hub, std
         fail conflict("$MADE/$id")
     }
     for e in known.table.entries {
+        // A route in a file takes the whole name, so it would silently end that of the cluster.
+        if e.host == args.name && known.table.served[e.served].source == .Cluster { fail conflict("${e.id.space}/${e.id.name}") }
         if e.host == args.name && (e.protocol == .Tls) == args.passthrough && (args.passthrough || !e.fit.exact && without_slash(e.fit.path) == args.path && e.fit.method == "" && e.fit.headers.is_empty() && e.fit.query.is_empty()) { fail conflict("${e.id.space}/${e.id.name}") }
     }
     let writes: Vec<FileWrite> = [write]

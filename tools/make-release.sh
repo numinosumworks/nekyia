@@ -22,6 +22,7 @@ grep -q "^const RELEASE_KEY: str = \"$public\"\$" src/release.blood || { echo "s
 grep -q "^PUBLIC_KEY='$line'\$" install.sh || { echo "install.sh has another key" >&2; exit 1; }
 
 version=$(sed -n 's/^const VERSION: str = "\(.*\)"$/\1/p' src/main.blood)
+echo "$version" | grep -Eq '^(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2}$' || { echo "the version $version is not like 1.2.3, and nobody could install it" >&2; exit 1; }
 case $(uname -m) in
     x86_64) processor=x86_64 ;;
     aarch64) processor=arm64 ;;

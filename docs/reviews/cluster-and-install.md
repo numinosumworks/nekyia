@@ -59,6 +59,15 @@ This review has two parts. The tests below were written from the design, the dec
 | I22 | The release tool gets a key that does not belong to the public one, or a strange version | It refuses, and the private key is not in its output or left on disk |
 | I23 | The workflow runs for a pull request from a stranger | It has no secrets, only the right to read, and actions fixed to a commit |
 
+## What happened with the findings
+
+Written by the author of the code on 2026-12-29, after the review. No second agent has looked at these repairs yet.
+
+- **Repaired:** 1 to 11, 16, 18, 19, and of the private ones the status and the backups. After a failed `restore`, Nekyia now checks that it is well again (a part of 12). All tests of the review pass, also the private ones, and `src/install_tests.blood` has new ones.
+- **Not changed:** the rest of 12, and 13, 14, 15, 17, and the private points about the size of lists, the folder of a backup and the addresses of services. They lose no routes and open no names. The owner can decide about them.
+
+The text below is from the reviewer and describes the code before the repairs.
+
 ## Findings
 
 The code was read at commit d9140f7. `src/review_install_tests.blood` holds 21 tests, of which 14 pass and 7 fail. Each failing test shows a finding below, and stays failing until the fault is repaired. Until then `tools/check.sh` fails too.

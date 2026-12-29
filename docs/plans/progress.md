@@ -15,8 +15,8 @@ Read [the assignment](first-version.md) first, then continue from "Next".
 | 3 | Traffic | done, [reviewed](../reviews/traffic.md) |
 | 4 | Encryption | done, [reviewed](../reviews/traffic.md) |
 | 5 | Agent interface | done, [reviewed](../reviews/agent.md) |
-| 6 | Kubernetes | busy: built, and all 50 official tests pass. The review by a second agent is missing |
-| 7 | Install, upgrade, rollback, uninstall | busy: everything passes on both processors, on the four systems in containers and on GitHub's own machines, also beside k3s. The review by a second agent is missing |
+| 6 | Kubernetes | done, [reviewed](../reviews/cluster-and-install.md) and repaired |
+| 7 | Install, upgrade, rollback, uninstall | done, [reviewed](../reviews/cluster-and-install.md) and repaired |
 | 8 | Operator skill, documents and the full list | done, except for the last run of all tests after the review of steps 6 and 7 |
 
 ## Testing and when it is done
@@ -73,6 +73,10 @@ The list from [the design](../design.md). A box is ticked only after the command
 | A release is one file: five signed lines, the signature and the program | One file cannot be mixed up with another version, and nothing runs before the check |
 | `rollback` keeps the names and routes of today | A name that the owner took away must not come back with an older program |
 | A backup holds no certificates, private keys or cluster token | A backup is often copied to places that are less safe |
+| A name that has a route in a file belongs to that file, on every port and path. The cluster can only have a more exact name | Otherwise anyone who can add a route in the cluster could take requests from the owner's own route |
+| The routes of a cluster can have 4096 names and matches together | Keeps memory limited. The rest is refused, with the reason in the status |
+| `restore` shows which names the backup allows, and refuses links and a backup that changed after the preview | A backup lies in a place that others may be able to change |
+| When an upgrade is cut off, the version before stays, and `rollback` goes back to it | Nobody checked the new one yet |
 | Nekyia does not announce new versions yet | That needs downloads, which come later |
 | An encrypted connection for an unknown name just closes, without an alert | The official Gateway API tests ask for it |
 | A certificate without names is reported and not used | Nobody could say for which name it was made |
@@ -81,9 +85,8 @@ The list from [the design](../design.md). A box is ticked only after the command
 
 - **The throwaway program is still there** (`proof/` and `.github/workflows/proof.yml`): a safety hook on the Mac refused its removal, so it was not tried again. Nothing depends on it, and the owner can delete both.
 
-- **The review of steps 6 and 7 by a second agent:** the owner's limits for the Mac allow no new agent at memory pressure level 2, and it was at that level at every check since the evening, also after my own containers were off. A watcher looked every 20 seconds until 06:20 on 2026-12-29 and never saw level 1 for a minute. No reviewer was started. The owner starts one when the Mac has memory, with [this brief](review-steps-6-and-7.md).
 
 ## Next
 
-1. A second agent reviews steps 6 and 7 with [this brief](review-steps-6-and-7.md), when the Mac has memory for it. The author read `install.blood`, `release.blood`, `install.sh`, `connect.blood`, `cluster.blood`, `follow.blood` and most of `keeper.blood` again on 2026-12-29 at 05:40 and found only the limit of the emergency stop under "Choices". That is not a review by a second agent.
+1. Look at the GitHub runs of the newest commit. The repairs after the review of steps 6 and 7 changed the code, so all six workflows must pass again.
 2. After a change of the code, run everything again on GitHub. All six workflows passed on commit `8f82816` and again on `5a17b65`, and only documents changed after the first. `traffic` takes about an hour. A push does not cancel a running one, but the new run waits for it, and a newer push replaces the one that waits.

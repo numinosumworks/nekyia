@@ -58,7 +58,7 @@ When the owner first has to allow the name, the route does not exist yet: run `n
 | `SERVICE_UNREACHABLE` | Check whether the service runs and on which port (`ss -ltn`). Start it, or correct the route. When their ports differ, the start program or the settings of the service say which one is right |
 | `ROUTE_REFUSED`, `ROUTE_FILE_DAMAGED` | Read the cause, and repair the file or the object in the cluster. For a damaged file, the last working version stays in use |
 | `NO_ROUTE` | Look at `nekyia routes`, and use `expose` when the route is missing |
-| `ROUTE_CONFLICT` | Look at the other route first. It may be there on purpose |
+| `ROUTE_CONFLICT` | Look at the other route first. It may be there on purpose. A name can have a route from a file or from the cluster, not both: the file goes first |
 | `ROUTE_NOT_OWN` | Change the route where it was made: in its file or in the cluster |
 | `OUTSIDE_BOUNDARY`, `APPROVAL_NEEDED` | Give the owner the command in `next` |
 | `CHANGES_PAUSED` | The owner runs `sudo nekyia resume` |
@@ -112,7 +112,7 @@ You prepare these, and the owner runs them. Most show a preview first and need `
 | Allow a name, or take it away | `sudo nekyia allow '*.home.example'`, `sudo nekyia disallow NAME` |
 | Turn on HTTPS | `sudo nekyia https on` |
 | Use the routes of the k3s on this server, 1.37 or newer | `sudo nekyia connect`. It turns Traefik off, and the preview says which routes stop working |
-| Change the version | `sudo nekyia upgrade --file PATH`. A version that is not healthy goes back by itself. `sudo nekyia rollback` goes back later |
+| Change the version | `sudo nekyia upgrade --file PATH`. A version that is not healthy goes back by itself. `sudo nekyia rollback` goes back later, also after an upgrade that was cut off |
 | Save and put back | `sudo nekyia backup FOLDER`, `sudo nekyia restore FOLDER`. Certificates and keys are not in the backup |
 | Remove Nekyia | `sudo nekyia uninstall`. With `--with-data` it also deletes all routes and names, for good |
 | Read the system's log | `sudo journalctl --unit=nekyia --lines=50` |

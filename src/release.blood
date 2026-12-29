@@ -38,7 +38,7 @@ priv fn not_a_release() -> Unfit { Unfit { why: "The file is not a release of Ne
 /// Whether the line that `rest` starts with holds the signature of `text`.
 priv fn is_signed(public: [u8; 32], text: [u8], rest: [u8]) -> bool {
     let head = std.bytes.of_str("signature ")
-    if rest.len() < 98 || !std.bytes.starts_with(rest, head) { return false }
+    if rest.len() < 99 || rest[98] != '\n' || !std.bytes.starts_with(rest, head) { return false }
     // 64 bytes are 88 characters, of which the last two are `=`.
     let signature = std.enc.base64_decode_vec(rest[10..98], .Standard) catch { std.Malformed { .. } => return false }
     signature.len() == 64 && std.crypto.ed25519_verify_bytes(public, text, signature) is .Valid

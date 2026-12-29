@@ -148,11 +148,16 @@ fn route_status(item: ClusterItem, verdicts: Vec<Verdict>, now: str) -> Option<s
     .Some("{\"parents\":[${std.text.join(others, ",")}]}")
 }
 
+const SHOWN_OUTSIDE: u64 = 10
+
 fn accepted_text(v: Verdict) -> str {
     if v.accepted == "Accepted" && v.outside.is_empty() { return "Nekyia serves this route" }
     if v.outside.is_empty() { return "Nekyia does not serve this route: ${refusal_text(v)}" }
     let name = v.outside[0].split(":")[0].clone()
-    "${if v.accepted == "Accepted" { "Nekyia serves a part of this route. " } else { "" }}The owner has not allowed ${std.text.join(v.outside, ", ")}. The owner can do that with sudo nekyia allow ${shell_word(name)}"
+    // Kubernetes refuses a message that is too long.
+    let shown = v.outside.slice(0, std.num.min(v.outside.len(), SHOWN_OUTSIDE))
+    let more = if v.outside.len() > SHOWN_OUTSIDE { " and ${v.outside.len() - SHOWN_OUTSIDE} more" } else { "" }
+    "${if v.accepted == "Accepted" { "Nekyia serves a part of this route. " } else { "" }}The owner has not allowed ${std.text.join(shown, ", ")}$more. The owner can do that with sudo nekyia allow ${shell_word(name)}"
 }
 
 fn resolved_text(reason: str) -> str {

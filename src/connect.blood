@@ -234,11 +234,11 @@ fn connect_cluster(socket: str, confirm: str) -> str needs { std.sys.Process, st
         let access = std.json.encode(make_account(server)?)
         let (_, preview) = ask_tool(socket, ToolCall { tool: CONNECT, args: access.clone() })
         let value = (std.json.decode<ChangeAnswer>(preview) catch { std.json.Bad { .. } => return preview }).confirm
-        // Without a value, Nekyia knows this account already, or says why not.
+        // Without a value, Nekyia knows this account already, or says why not. Traefik stays on then.
         if value != "" {
             let (result, done) = ask_tool(socket, ToolCall { tool: CONNECT, args: access, confirm: value })
             if result != 0 { return done }
-        }
+        } else if !(std.json.decode<AnyAnswer>(preview) ?? AnyAnswer { ok: false }).ok { return preview }
     }
     if traefik {
         log_system(effects, "")
