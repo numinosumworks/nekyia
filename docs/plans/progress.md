@@ -88,4 +88,4 @@ The list from [the design](../design.md). A box is ticked only after the command
 
 1. A second agent reviews steps 6 and 7 with [this brief](review-steps-6-and-7.md), when the Mac has memory for it. The author read `install.blood`, `release.blood`, `install.sh`, `connect.blood`, `cluster.blood`, `follow.blood` and most of `keeper.blood` again on 2026-12-29 at 05:40 and found only the limit of the emergency stop under "Choices". That is not a review by a second agent.
 2. The skills, when the owner allows those files. Then the test in `evals/fresh-agent.md`.
-3. After a change of the code, run everything again on GitHub. All six workflows passed on commit `8f82816`, and only documents changed after it. `traffic` takes 70 minutes and is cancelled by every push.
+3. After a change of the code, run everything again on GitHub. All six workflows passed on commit `8f82816` and again on `5a17b65`, and only documents changed after the first. `traffic` takes about an hour. A push does not cancel a running one, but the new run waits for it, and a newer push replaces the one that waits.
