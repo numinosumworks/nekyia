@@ -66,6 +66,79 @@ Written by the author of the code on 2026-12-29, after the review. The reviewer 
 - **Repaired:** 1 to 11, 16, 18, 19, and of the private ones the status and the backups. After a failed `restore`, Nekyia now checks that it is well again (a part of 12). All tests of the review pass, also the private ones, and `src/install_tests.blood` has new ones.
 - **Not changed:** the rest of 12, and 13, 14, 15, 17, and the private points about the size of lists, the folder of a backup and the addresses of services. They lose no routes and open no names. The owner can decide about them.
 
+## Third look
+
+2026-12-29 · by the reviewer, who did not write the repairs
+
+This looks at commits 2ce1933 and ea550a8. `src/review_install_tests.blood` and `src/review_repairs_tests.blood` are the same as in 981a54b: no test was changed or removed. All 21 and all 15 pass, and so do the 12 tests of the author and the 13 private ones that should. `src/review_repairs_2_tests.blood` has 12 new tests, of which 4 pass and 8 fail. The failing ones stay until the faults are repaired, so `tools/check.sh` fails until then.
+
+The author changed three places in older tests of `src/install_tests.blood`. The names of a pattern follow the decision of the owner. The limit in the test for many routes is now the one of a namespace, which follows from 20b. The test for a cut-off upgrade now calls `save_state` first, as the program does. Nothing else was loosened.
+
+The tests use files in memory and a fake for the system programs. "Seen" means that a test showed it, "read" that nothing was run. Run them with `blood test src/review_repairs_2_tests.blood -k "third: "`.
+
+### Verdict for each finding
+
+| Finding | Verdict | How it was checked |
+|---|---|---|
+| 3 | Partly, as the author says. A `disallow` during the check is still undone, but the answer now says so. After a power failure and a `restore` of the copy, nothing says it | Read |
+| 4 | Repaired. It brings the small fault 39 | Seen |
+| 20a | Repaired. Root takes nothing from the folder of the service there any more. The same kind of fault is in another place, see 34c | Seen |
+| 20b | Repaired for one namespace. Five namespaces can still fill the room of all, see 42 | Seen, the last point read |
+| 20c | Repaired. Something else beside the table has no limit, see 34b | Seen |
+| 20d | Repaired as the owner decided, with one gap, see 34a | Seen |
+| 21 | Repaired. A move is used, and the service starts whatever else fails | Seen |
+| 22 | Partly. `doctor` and the previews say where the copy is, but see 35 to 38 | Seen |
+| 23, 24, 25 | Repaired. For 24, `status` and `doctor` still say nothing, see 40 | Seen |
+| 26 to 31 | Repaired | Seen |
+| 32 | Decided by the owner, and the code does it | Seen |
+| 33 | Not changed, as the author says. The preview does show what the cluster loses, also for a pattern | Seen |
+
+### Serious
+
+**34a. and 34b.** These have a way to use them, so their details are only in the private file:
+
+- 34a: The rule for who owns a name does not hold for every route in a file (`src/table.blood:90`, seen).
+- 34b: What is kept about services has no limit (`src/table.blood:122`, was there before the repairs, seen, the memory is calculated).
+
+**35. A second change makes Nekyia forget that the names are gone** (seen). A `restore` was cut off and the names are gone. The owner then runs `rollback` or `upgrade`. `save_state` moves the good copy to `/var/lib/nekyia-before-TIME` and copies the empty folder (`src/install.blood:163`). When this change ends, also when it fails, `end_change` removes `UNFINISHED`. From then on `doctor` is silent, and the answer says that Nekyia has "everything it knew before the change". `restore /var/lib/nekyia-before`, which the owner read earlier, now brings back the empty folder. Nothing is lost, and the preview did warn, but the exact name of the folder is never shown.
+Test: "a second change that fails does not hide that the names of the first are gone".
+
+### Small
+
+- **34c.** When root removes the access to the cluster, one step needs another way. Details are private (`src/install.blood:474`, made worse by 2ce1933, seen, its command was run in a container).
+- **36.** `CHANGE_CUT_OFF` can be shown although nothing was changed, and it stays until the next change that ends well. `restore` of Nekyia's own copy writes `UNFINISHED` before `save_state`. When `save_state` fails, for example on a full disk, nobody removes the file (new, seen). Test: "a restore that changed nothing does not count as cut off".
+- **37.** `doctor` and the previews can name a copy that is not there. When `save_state` stops after it moved the old copy aside and before the new one is in its place, `/var/lib/nekyia-before` does not exist, and the good copy has a name with a time (`src/install.blood:163`, new, seen). Test: "the copy that doctor and the previews name is there".
+- **38.** The advice `sudo nekyia restore /var/lib/nekyia-before` is refused in two cases. In both, the copy is good and can only be put back by hand:
+  - A route file is a link. Nekyia serves such files, and `cp -a` keeps the link in the copy (`src/install.blood:485` checks this for `backup`, `save_state` does not, new, seen). Test: "Nekyia can restore its own copy when a route file is a link".
+  - The copy has the number of a newer version. `rollback` is run by the newer version, so when it is cut off after the swap, the older one refuses the copy and says "upgrade Nekyia first" (`src/install.blood:553`, new, seen with a copy made by hand). Test: "after a rollback that was cut off, the version before can restore the copy".
+- **39.** `uninstall` never ends when it could not start k3s and k3s is removed afterwards. The new file `/var/lib/nekyia-traefik` stays, so each run tries k3s again and fails with "k3s cannot be started again". Before, the file that counted was in the folder of k3s and went away with it. The answer does not name the new file (`src/install.blood:413`, new, seen). Test: "uninstall ends when k3s is gone, or says what is in its way".
+- **40.** `status` says nothing when only a part of a cluster route is served, for example after the owner added a file with one of its names. `routes` and the state in the cluster do say it. The log has a line "route served" without a reason (`src/look.blood:103`, seen, the log read). Test: "status tells that a part of a route is not served".
+- **41.** `backup` after a cut-off saves the empty folder and says that names and routes are saved, without a word about the copy (seen). Test: "a backup of a home that lost its names says so".
+- **42.** The limit for all namespaces is 20,480 entries, five times the limit of one. Who can write in five namespaces with old routes can still keep out newer ones. The table can also be five times as large as before, and each request goes through it twice (read, the cost was not measured).
+- **43.** `UNCHECKED` and `UNFINISHED` can come from two different changes: an upgrade that misses only its last step, and then a `restore` that is cut off. The healthy version then counts as unchecked, as in 27 (`src/install.blood:224`, read).
+
+### Checked and found good
+
+By a test that passes:
+
+- `rollback`, `restore` of a backup and `restore` of Nekyia's own copy were stopped after each of their system commands, 38, 44 and 45 of them. Each time the names were in use, or in the copy that Nekyia names, and that copy could be previewed for a `restore`.
+- A file that the owner adds by hand takes its names from the cluster, and `status` and the log say so. When it is removed, the cluster has them again.
+- A name or pattern in a file also keeps out a `TLSRoute` of the cluster on port 443.
+- `undo` shows when it takes a name from the cluster, for a name and for a pattern, also when the cluster uses only one path.
+
+By reading only:
+
+- `swap_in` moves only between folders in places of root, and moves the old folder back when the second move fails.
+- The emergency stop that is kept after a failed change is written only into the copy of root.
+- The time that decides which routes are older comes from the cluster, and a user of the cluster cannot choose it.
+
+### Not checked
+
+- Nothing was run with systemd, k3s, a real full disk or a real power failure. The fake stops the system commands, but files that Nekyia writes itself are still written after the stop. One small container was used for the command of 34c.
+- Whether another program can change the folder of the service in a harmful way while `cp -a` copies it.
+- How much memory and time a full table needs.
+- `install.sh` and `tools/make-release.sh` were not run.
+
 ## What happened after the second look
 
 Written by the author of the code on 2026-12-29. No second agent has looked at this second round of repairs yet.
