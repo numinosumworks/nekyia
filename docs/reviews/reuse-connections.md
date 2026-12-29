@@ -97,3 +97,17 @@ On the Mac unless said otherwise, with Blood 0.0.26.
 - A real Kubernetes cluster, and a pod address that another pod gets within 4 seconds
 - 1024 connections at once, the 10 GB transfer and the WebSocket of an hour
 - The numbers of the benchmark that decision 0007 mentions
+
+## Repairs
+
+Added on 2026-12-29 by the agent that wrote the code. Nobody else has checked them yet.
+
+| Finding | What changed | Result |
+|---|---|---|
+| 1 | When sending to a service fails, Nekyia first reads what the service already sent | The answer arrived 60 of 60 times on the Mac and on Linux arm64 |
+| 2 | Linux ends a used connection when the other machine confirms nothing for 5 seconds | 502 after 6.2 seconds, and nothing within 40 seconds without the repair. A service that takes 8 seconds to answer still gets its time |
+| 3 | The owner decided that a connection is only used again for the same visitor. Decision 0007 says what stays | The reviewer's test for this finds nothing any more |
+| 4 | `tools/reuse-test.py` checks that visitors do not share connections, and `tools/review-reuse.py` runs on GitHub | Pass |
+| 5 | Decision 0007 says it | No change to the code |
+
+In `tools/review-reuse.py`, the check for at most 128 connections was replaced, because that limit is gone. It now checks that each visitor has at most one, and that none stays when the visitors leave.

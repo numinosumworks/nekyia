@@ -1,5 +1,5 @@
-"""Tests that one visitor never gets the answer meant for another, when Nekyia uses a connection to a
-service again. Only on 127.0.0.1.
+"""Tests that every request gets its own answer when Nekyia uses a connection to a service again, and
+that it does so only for the same visitor. Only on 127.0.0.1.
 
 python3 tools/reuse-test.py PROGRAM
 """
@@ -120,7 +120,46 @@ def stop():
 atexit.register(stop)
 
 
-def ask(path, method="GET", extra="", body=b""):
+class Visitor:
+    """One visitor, that keeps its connection for the next request."""
+    def __init__(self): self.sock = None
+
+    def leave(self):
+        if self.sock: self.sock.close()
+        self.sock = None
+
+    def ask(self, path, method="GET", extra="", body=b""):
+        """Returns everything that came until the answer was complete."""
+        for _ in range(2):
+            is_new = self.sock is None
+            if is_new: self.sock = socket.create_connection(("127.0.0.1", WEB), 5); self.sock.settimeout(8)
+            got = b""
+            try:
+                self.sock.sendall(f"{method} {path} HTTP/1.1\r\nHost: app.home.example\r\n{extra}\r\n".encode() + body)
+                while not self.is_whole(got, method):
+                    more = self.sock.recv(65536)
+                    if not more: self.leave(); break
+                    got += more
+            except OSError: self.leave()
+            # Nekyia may have closed the connection after the last answer.
+            if got or is_new: return got
+
+    @staticmethod
+    def is_whole(got, method):
+        start, end, rest = got.partition(b"\r\n\r\n")
+        if not end: return False
+        if start.startswith(b"HTTP/1.1 103"): return Visitor.is_whole(rest, method)
+        if method == "HEAD" or start.startswith(b"HTTP/1.1 204"): return True
+        length = re.search(rb"(?mi)^content-length: (\d+)\r?$", start)
+        if length: return len(rest) >= int(length[1])
+        return b"chunked" in start.lower() and rest.endswith(b"0\r\n\r\n")
+
+
+home = Visitor()
+ask = home.ask
+
+
+def ask_alone(path, method="GET", extra="", body=b""):
     """One visitor with its own connection. Returns the whole answer."""
     with socket.create_connection(("127.0.0.1", WEB), 5) as s:
         s.settimeout(8)
@@ -150,8 +189,14 @@ else:
     print(open(folder + "/log").read()); raise SystemExit("FAIL it does not start")
 
 a, b = ask("/a"), ask("/b")
-check("two visitors get their own answers", is_for(a, "/a") and is_for(b, "/b"))
+check("two requests get their own answers", is_for(a, "/a") and is_for(b, "/b"))
 check("the second one uses the same connection", used("/a") == used("/b"), f"{used('/a')} {used('/b')}")
+others = [ask_alone(f"/other{i}") for i in range(20)]
+ask("/c")
+check("another visitor never gets that connection", all(is_for(got, f"/other{i}") for i, got in enumerate(others)) and len({used(f"/other{i}")[0] for i in range(20)} | {used("/a")[0]}) == 21)
+check("and it stays for the first one", used("/c") == used("/a"))
+home.leave(); time.sleep(0.5)
+check("when the visitor leaves, its connection to the service ends", used("/a")[0] in ended)
 ask("/chunks1"); ask("/after-chunks")
 check("also after an answer in chunks", used("/chunks1") == used("/after-chunks"))
 
@@ -160,11 +205,11 @@ for kind in ("/extra-now", "/extra-later", "/says-close", "/old", "/both", "/emp
     got = ask("/after" + kind)
     check(f"a new connection after {kind}", is_for(got, "/after" + kind) and used(kind)[-1] != used("/after" + kind)[-1] and b"poison" not in got)
 
-# Without a pause, the extra answer can arrive while the next visitor waits.
+# Without a pause, the extra answer can arrive while the next request waits.
 wrong = 0
 for i in range(200):
     ask("/extra-now"); wrong += not is_for(ask(f"/next{i}"), f"/next{i}")
-check("an extra answer never reaches the next visitor", wrong == 0, f"{wrong} of 200")
+check("an extra answer never reaches the next request", wrong == 0, f"{wrong} of 200")
 
 for name, method, extra, body in (("POST", "POST", "Content-Length: 2\r\n", b"hi"), ("DELETE", "DELETE", "", b""), ("HEAD", "HEAD", "", b""), ("GET with data", "GET", "Content-Length: 2\r\n", b"hi"), ("NTLM", "GET", "Authorization: NTLM abc\r\n", b"")):
     path = "/alone-" + name.replace(" ", "-")
@@ -194,9 +239,10 @@ check("a silent connection is closed after about 4 seconds", number in ended and
 wrong, total = [], 0
 def visitor(v):
     global total
+    me = Visitor()
     for i in range(60):
         path = ("/v", "/chunks", "/extra-now", "/says-close", "/drop", "/then-close")[(v + i) % 6] + f"-{v}-{i}"
-        got = ask(path)
+        got = me.ask(path)
         good = path.encode() in got and got.count(b"HTTP/1.1") == 1 and b"poison" not in got
         with lock:
             total += 1

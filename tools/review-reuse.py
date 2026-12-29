@@ -131,12 +131,28 @@ for i in range(200):
     wrong += not ask(f"/{i}", host).endswith(f"\r\n\r\n{host}/{i}".encode())
 check("a request never uses the connection of another service", wrong == 0, f"{wrong} of 200")
 
-visitors = [threading.Thread(target=ask, args=(f"/slow{i}",)) for i in range(200)]
-for v in visitors: v.start()
-for v in visitors: v.join()
+# The rules changed after the review: a connection is only used again for the same visitor.
+wrong = 0
+with socket.create_connection(("127.0.0.1", WEB), 5) as s:
+    s.settimeout(5)
+    for i in range(200):
+        host = ("first", "second")[i // 2 % 2]
+        s.sendall(f"GET /{i} HTTP/1.1\r\nHost: {host}.home.example\r\n\r\n".encode())
+        got, want = b"", f"\r\n\r\n{host}/{i}".encode()
+        while not got.endswith(want) and (more := s.recv(65536)): got += more
+        wrong += got.count(b"HTTP/1.1") != 1 or not got.endswith(want)
+check("also when one visitor asks for both services in turn", wrong == 0, f"{wrong} of 200")
+
+socks = [socket.create_connection(("127.0.0.1", WEB), 5) for _ in range(200)]
+for s in socks: s.sendall(b"GET /slow HTTP/1.1\r\nHost: first.home.example\r\n\r\n")
+for s in socks: s.settimeout(5); s.recv(65536)
+time.sleep(0.2)
+with lock: left = len(is_open)
+check("each visitor keeps at most one connection", 0 < left <= 200, left)
+for s in socks: s.close()
 time.sleep(0.5)
 with lock: left = len(is_open)
-check("at most 128 silent connections stay", 0 < left <= 128, left)
+check("and none stays when the visitors left", left == 0, left)
 
 # On a Mac, the reset after the answer sometimes comes first, so not all of them have to arrive.
 good = sum(ask("/upload", method="POST", size=3_000_000).startswith(b"HTTP/1.1 413") for _ in range(60))
