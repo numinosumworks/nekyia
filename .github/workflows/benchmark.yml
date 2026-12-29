@@ -1,7 +1,7 @@
 name: benchmark
 
 on:
-  # Only when the benchmark itself changes: it says nothing about right or wrong.
+  # Only when the benchmark itself changes, because it says nothing about right or wrong.
   push:
     paths: [tools/benchmark.py, .github/workflows/benchmark.yml]
 
