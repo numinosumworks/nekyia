@@ -1,0 +1,386 @@
+namespace nekyia
+
+// Written for the review of steps 6 and 7 by an agent that did not write the code. The list these come
+// from is in docs/reviews/cluster-and-install.md. A test that fails here shows a fault that is not
+// repaired yet.
+
+/// Copies a file or a folder with everything in it.
+fn copy_tree(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.sys.Fs.list(from)) is .Ok(entries) {
+        std.sys.Fs.make_dir_all(to)?
+        for e in entries { copy_tree("$from/${e.name}", "$to/${e.name}")? }
+        return
+    }
+    std.sys.Fs.write(to, std.sys.Fs.read(from)?)?
+}
+
+fn last_part(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+/// What the programs of the system do that Nekyia runs, on the files in memory. `None` when it fails.
+fn play(line: str, words: Vec<str>) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let plain = words.filter { w => !w.starts_with("-") }
+    match words[0] {
+        "cp" => {
+            let to = plain[2].clone()
+            // An existing folder gets the copy inside it.
+            if (try std.sys.Fs.list(to)).is_ok() { to = "$to/${last_part(plain[1])}" }
+            copy_tree(plain[1], to)?
+        }
+        "rm" => for p in plain.slice(1, plain.len()) { if std.sys.Fs.exists(p)? { std.sys.Fs.remove_tree(p)? } },
+        "mv" => std.sys.Fs.rename(plain[1], plain[2])?,
+        "install" => if words[1] == "-d" { std.sys.Fs.make_dir_all(plain[plain.len() - 1])? } else {
+            let to = plain[plain.len() - 1].clone()
+            std.sys.Fs.make_dir_all(std.path.parent(to) ?? "/")?
+            copy_tree(plain[plain.len() - 2], to)?
+        },
+        "uname" => return .Some("aarch64\n"),
+        _ => {
+            // A program in this test is a file that holds its version.
+            if words[0].starts_with("/") && words.len() == 2 && words[1] == "version" { return .Some("{\"ok\":true,\"name\":\"nekyia\",\"version\":\"${(std.sys.Fs.read_text(words[0]) ?? "").trim()}\"}") }
+        }
+    }
+    .Some("")
+}
+
+/// The server on which root runs the commands. Every command with one of `broken` in it fails, and
+/// what ran is in `/calls`.
+layer Machine(broken: Vec<str>): std.sys.Process needs { std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let words: Vec<str> = [cmd.program.clone()]
+        for a in cmd.args { words.push(a.clone()) }
+        let line = std.text.join(words, " ")
+        std.sys.write_text("/calls", "${std.sys.Fs.read_text("/calls") ?? ""}$line\n")?
+        let said: Option<str> = if broken.any({ b => line.contains(b) }) { .None } else { play(line, words)? }
+        std.sys.Output { status: .Code { code: if said.is_some() { 0 } else { 1 } }, stdout: said ?? "", stderr: "", timed_out: false, elapsed_ms: 0 }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "/tmp/nekyia" }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } {}
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+/// An installed Nekyia with a boundary, a program and its service.
+fn installed(version: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for folder in ["$DATA/routes", "$DATA/saved", ROUTES, SYSTEM_LOGS, "/usr/local/bin", "/usr/local/lib/nekyia", "/etc/systemd/system", "/etc/rancher/k3s/config.yaml.d", "/backups", "/run"] { std.sys.Fs.make_dir_all(folder)? }
+    std.sys.write_text(PROGRAM, version)?
+    std.sys.write_text(UNIT, SERVICE)?
+    std.sys.write_text("$DATA/gateway.yaml", "names of now")?
+}
+
+fn calls() -> str needs { std.sys.Fs } { std.sys.Fs.read_text("/calls") ?? "" }
+
+fn said_by(run: || -> Result<str, Refused>) -> ChangeAnswer fails { std.json.Bad } {
+    std.json.decode<ChangeAnswer>(match run() { .Ok(text) => text, .Err(why) => refused(why) })?
+}
+
+/// Runs a command twice: for the preview, and with its value.
+fn twice(run: |str| -> Result<str, Refused>) -> ChangeAnswer fails { std.json.Bad } {
+    let preview = said_by() { => run("") }?
+    if preview.confirm == "" { return preview }
+    said_by() { => run(preview.confirm) }?
+}
+
+fn list_text(kind: str, items: str) -> str {
+    let version = if kind == "Service" || kind == "Namespace" { "v1" } else if kind == "EndpointSlice" { "discovery.k8s.io/v1" } else { "gateway.networking.k8s.io/v1" }
+    "{\"kind\":\"${kind}List\",\"apiVersion\":\"$version\",\"items\":[$items]}"
+}
+
+fn object(space: str, name: str, spec: str) -> str { "{\"metadata\":{\"name\":\"$name\",\"namespace\":\"$space\",\"generation\":1,\"resourceVersion\":\"7\"},\"spec\":{$spec}}" }
+
+fn gateway_with(space: str, name: str, listeners: str) -> str { object(space, name, "\"gatewayClassName\":\"nekyia\",\"listeners\":[$listeners]") }
+
+fn route_with(space: str, name: str, parent_space: str, host: str, service: str) -> str {
+    object(space, name, "\"parentRefs\":[{\"name\":\"home\",\"namespace\":\"$parent_space\"}],\"hostnames\":[\"$host\"],\"rules\":[{\"backendRefs\":[{\"name\":\"photos\"$service,\"port\":80}]}]")
+}
+
+fn slice_to(space: str, address: str, port: u16) -> str { "{\"metadata\":{\"name\":\"photos-1\",\"namespace\":\"$space\",\"labels\":{\"kubernetes.io/service-name\":\"photos\"}},\"ports\":[{\"name\":\"\",\"port\":$port}],\"endpoints\":[{\"addresses\":[\"$address\"]}]}" }
+
+fn lists_of(texts: Vec<str>) -> Vec<ClusterList> fails { std.json.Bad } {
+    let c = Cluster {}
+    for t in texts { add_list(mut c, std.bytes.of_str(t))? }
+    c.lists.clone()
+}
+
+fn table_of(texts: Vec<str>) -> Table fails { std.json.Bad, Damaged } { build_table([Allowed { host: "*.home.example", port: 80, protocol: .Http }], [cluster_world(lists_of(texts)?, [])?]) }
+
+const OPEN_80: str = "{\"name\":\"http\",\"port\":80,\"protocol\":\"HTTP\",\"allowedRoutes\":{\"namespaces\":{\"from\":\"All\"}}}"
+
+fn photos_in(space: str) -> str { object(space, "photos", "\"ports\":[{\"port\":80}]") }
+
+/// Where requests for this name go.
+fn goes_to(t: Table, host: str) -> str {
+    let .Some(i) = find_entry(t, Ask { port: 80, protocol: .Http, host: host.clone() }) else { return "-" }
+    served_to(t.served[t.entries[i].served])
+}
+
+test "review: no Gateway of the cluster opens a name or a port that the owner did not allow" {
+    for listener in [
+        "{\"name\":\"a\",\"port\":80,\"protocol\":\"HTTP\"}", "{\"name\":\"a\",\"port\":80,\"protocol\":\"HTTP\",\"hostname\":\"*.example\"}", "{\"name\":\"a\",\"port\":80,\"protocol\":\"HTTP\",\"hostname\":\"evil.example\"}",
+        "{\"name\":\"a\",\"port\":8443,\"protocol\":\"HTTP\"}", "{\"name\":\"a\",\"port\":443,\"protocol\":\"HTTPS\"}", "{\"name\":\"a\",\"port\":443,\"protocol\":\"TLS\",\"tls\":{\"mode\":\"Passthrough\"}}",
+    ] {
+        for host in ["evil.example", "home.example", "evilhome.example", "a.home.example.evil", "*.example"] {
+            let t = table_of([CLASSES, list_text("Gateway", gateway_with("web", "home", listener)), list_text("HTTPRoute", route_with("web", "r", "web", host, "")), list_text("Service", photos_in("web")), list_text("EndpointSlice", slice_to("web", "10.42.0.7", 80))])?
+            for e in t.entries { assert e.port == 80 && e.protocol == .Http && fits_host("*.home.example", e.host) }
+            assert goes_to(t, "evil.example") == "-" && goes_to(t, "home.example") == "-" && goes_to(t, "evilhome.example") == "-"
+        }
+    }
+}
+
+test "review: only an exact grant opens a service in another namespace" {
+    for (grant, is_open) in [
+        ("", false),
+        ("\"from\":[{\"group\":\"gateway.networking.k8s.io\",\"kind\":\"HTTPRoute\",\"namespace\":\"web\"}],\"to\":[{\"group\":\"\",\"kind\":\"Service\",\"name\":\"photos\"}]", true),
+        ("\"from\":[{\"group\":\"gateway.networking.k8s.io\",\"kind\":\"HTTPRoute\",\"namespace\":\"other\"}],\"to\":[{\"group\":\"\",\"kind\":\"Service\"}]", false),
+        ("\"from\":[{\"group\":\"gateway.networking.k8s.io\",\"kind\":\"TLSRoute\",\"namespace\":\"web\"}],\"to\":[{\"group\":\"\",\"kind\":\"Service\"}]", false),
+        ("\"from\":[{\"group\":\"gateway.networking.k8s.io\",\"kind\":\"HTTPRoute\",\"namespace\":\"web\"}],\"to\":[{\"group\":\"\",\"kind\":\"Service\",\"name\":\"photo\"}]", false),
+        ("\"from\":[{\"group\":\"gateway.networking.k8s.io\",\"kind\":\"HTTPRoute\",\"namespace\":\"web\"}],\"to\":[{\"group\":\"\",\"kind\":\"Secret\"}]", false),
+    ] {
+        // The grant counts only in the namespace of the service.
+        for space in ["private", "web"] {
+            let grants = if grant == "" { "" } else { object(space, "g", grant) }
+            let t = table_of([CLASSES, list_text("Gateway", gateway_with("web", "home", OPEN_80)), list_text("HTTPRoute", route_with("web", "r", "web", "a.home.example", ",\"namespace\":\"private\"")), list_text("ReferenceGrant", grants), list_text("Service", photos_in("private")), list_text("EndpointSlice", slice_to("private", "10.42.0.7", 80))])?
+            assert goes_to(t, "a.home.example").contains("10.42.0.7") == (is_open && space == "private")
+        }
+    }
+}
+
+test "review: a route attaches only from the namespaces that the Gateway allows" {
+    let labels = "{\"metadata\":{\"name\":\"far\",\"labels\":{\"team\":\"red\"}}}"
+    for (from, is_open) in [("{}", false), ("{\"from\":\"Same\"}", false), ("{\"from\":\"All\"}", true), ("{\"from\":\"None\"}", false), ("{\"from\":\"all\"}", false), ("{\"from\":\"Selector\"}", false), ("{\"from\":\"Selector\",\"selector\":{\"matchLabels\":{\"team\":\"red\"}}}", true), ("{\"from\":\"Selector\",\"selector\":{\"matchLabels\":{\"team\":\"blue\"}}}", false), ("{\"from\":\"Selector\",\"selector\":{\"matchLabels\":{\"team\":\"red\"},\"matchExpressions\":[{\"key\":\"x\",\"operator\":\"Exists\"}]}}", false)] {
+        let listener = "{\"name\":\"http\",\"port\":80,\"protocol\":\"HTTP\",\"allowedRoutes\":{\"namespaces\":$from}}"
+        let t = table_of([CLASSES, list_text("Gateway", gateway_with("web", "home", listener)), list_text("HTTPRoute", route_with("far", "r", "web", "a.home.example", "")), list_text("Namespace", labels), list_text("Service", photos_in("far")), list_text("EndpointSlice", slice_to("far", "10.42.0.7", 80))])?
+        assert (goes_to(t, "a.home.example") != "-") == is_open
+    }
+}
+
+test "review: a service of the cluster does not lead to this server or its cable" {
+    for address in ["127.0.0.1", "127.8.8.8", "0.0.0.0", "169.254.169.254", "255.255.255.255", "224.0.0.1", "::1", "::", "::ffff:127.0.0.1", "::ffff:169.254.169.254", "fe80::1", "ff02::1", "64:ff9b::7f00:1"] {
+        let t = table_of([CLASSES, list_text("Gateway", gateway_with("web", "home", OPEN_80)), list_text("HTTPRoute", route_with("web", "r", "web", "a.home.example", "")), list_text("Service", photos_in("web")), list_text("EndpointSlice", slice_to("web", address, 6443))])?
+        for s in t.served { for c in s.choices { assert c.targets.is_empty() } }
+    }
+    // Nor does a name, which could stand for any address.
+    let named = object("web", "photos", "\"type\":\"ExternalName\",\"externalName\":\"localhost\",\"ports\":[{\"port\":80}]")
+    let t = table_of([CLASSES, list_text("Gateway", gateway_with("web", "home", OPEN_80)), list_text("HTTPRoute", route_with("web", "r", "web", "a.home.example", "")), list_text("Service", named), list_text("EndpointSlice", "")])?
+    for s in t.served { for c in s.choices { assert c.targets.is_empty() } }
+}
+
+test "review: a Gateway cannot use a certificate outside its folder or of another Secret" {
+    let facts = StatusFacts { certificates: ["web_photos", "private_photos"] }
+    for (ref, reason) in [("{\"name\":\"photos\"}", "ResolvedRefs=ResolvedRefs"), ("{\"name\":\"../private_photos\"}", "InvalidCertificateRef"), ("{\"name\":\"photos\",\"namespace\":\"private\"}", "RefNotPermitted"), ("{\"name\":\"private_photos\"}", "InvalidCertificateRef"), ("{\"name\":\"\"}", "InvalidCertificateRef"), ("{\"name\":\"photos\",\"namespace\":\"../web\"}", "RefNotPermitted")] {
+        let world = cluster_world(lists_of([CLASSES, list_text("Gateway", gateway_with("web", "home", "{\"name\":\"s\",\"port\":443,\"protocol\":\"HTTPS\",\"tls\":{\"certificateRefs\":[$ref]}}"))])?, [])?
+        let states = listener_states(world, Table {}, world.gateways[0], facts, [], 1, TIME)
+        assert std.text.join(states[0].conditions.map({ k => "${k.kind}=${k.reason}" }), " ").contains(reason)
+    }
+}
+
+test "review: connect takes only an address that is encrypted and has no user in it" {
+    let good = ClusterAccess { server: "https://127.0.0.1:6443", ca: "-----BEGIN CERTIFICATE-----\nx", token: "t" }
+    assert is_usable(good)
+    let taken: Vec<str> = []
+    for server in ["http://127.0.0.1:6443", "https:/127.0.0.1", "HTTPS://127.0.0.1", "", "https://127.0.0.1/x", "https://", "https://user:word@127.0.0.1:6443", "https://127.0.0.1:6443?x=", "https://127.0.0.1:6443#", "https://127.0.0.1\r\nX: y", "https://a b"] { if is_usable(ClusterAccess { server: server.clone(), ..good.clone() }) { taken.push(server.clone()) } }
+    assert std.text.join(taken, " | ") == ""
+    for access in [ClusterAccess { token: "", ..good.clone() }, ClusterAccess { ca: "", ..good.clone() }, ClusterAccess { address: "x", ..good.clone() }] { assert !is_usable(access) }
+}
+
+test "review: only the owner connects, and the token is in no answer and no log" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Net.Live, Nameless, Log.Files("/data"), Hub.Live, Keeper.Live(PLACE.folders), Certificates.Folder("/certificates"), Manage.Server(PLACE) } {
+        prepare()?
+        let access = "{\"server\":\"https://127.0.0.1:1\",\"ca\":\"-----BEGIN CERTIFICATE-----\\nx\",\"token\":\"secret-token\"}"
+        for confirm in ["", "0123456789abcdef"] { assert as_user(1000, "connect", access, confirm)?.code == "APPROVAL_NEEDED" }
+        assert !std.sys.Fs.exists("/data/cluster.json")?
+        let preview = Manage.call(Caller { uid: 0, user: "root" }, ToolCall { tool: "connect", args: access.clone() })
+        assert !preview.contains("secret-token")
+        assert owner("connect", access)?.changed && read_access("/data").is_some()
+        for tool in ["status", "routes", "report", "doctor"] { assert !asked(tool, "").contains("secret-token") }
+        for file in ["/data/changes.log", "/data/events.log"] { assert !(std.sys.Fs.read_text(file) ?? "").contains("secret-token") }
+        assert as_user(1000, "pause", "", "")?.changed && owner("connect", access)?.code == "CHANGES_PAUSED"
+    }
+}
+
+test "review: a list that is broken gives nothing, and an empty one is a change" {
+    for text in ["", "{", "[]", "null", "{}", "{\"kind\":\"SecretList\",\"items\":[]}", "{\"kind\":\"HTTPRouteList\",\"items\":{}}", "{\"kind\":\"HTTPRouteList\",\"items\":[{}]}", "{\"kind\":\"HTTPRouteList\",\"items\":[1]}", "{\"kind\":\"HTTPRouteList\",\"items\":[{\"metadata\":{\"name\":\"a\"}}"] {
+        let c = Cluster {}
+        assert (try add_list(mut c, std.bytes.of_str(text))).is_err() && c.lists.is_empty()
+    }
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Net.Live, Nameless, Log.Files("/data"), Hub.Live, Keeper.Live(PLACE.folders) } {
+        prepare()?
+        std.sys.write_text("/data/gateway.yaml", boundary_text(Id { space: "default", name: "nekyia" }, [new_listener(.Http, "*.home.example", 80)]))?
+        Keeper.refresh()
+        let texts: Vec<str> = [CLASSES, list_text("Gateway", gateway_with("web", "home", OPEN_80)), list_text("HTTPRoute", route_with("web", "r", "web", "a.home.example", "")), list_text("Service", photos_in("web")), list_text("EndpointSlice", slice_to("web", "10.42.0.7", 80))]
+        Keeper.use_cluster(lists_of(texts)?)?
+        assert places() == "http://a.home.example>10.42.0.7:80"
+        texts[2] = list_text("HTTPRoute", "")
+        Keeper.use_cluster(lists_of(texts)?)?
+        assert places() == ""
+    }
+}
+
+test "review: a saved copy with a right checksum cannot open more than the boundary" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Net.Live, Nameless, Log.Files("/data"), Hub.Live } {
+        for folder in ["/data/routes", "/data/saved", "/routes"] { std.sys.Fs.make_dir_all(folder)? }
+        std.sys.write_text("/data/gateway.yaml", boundary_text(Id { space: "default", name: "nekyia" }, [new_listener(.Http, "*.home.example", 80)]))?
+        let saved: Vec<Vec<ClusterList>> = []
+        for text in ["not: [a list", "", "kind: Secret"] { saved.push([ClusterList { kind: "HTTPRoute", text: text.clone() }]) }
+        saved.push(lists_of([CLASSES, list_text("Gateway", gateway_with("web", "home", OPEN_80)), list_text("HTTPRoute", route_with("web", "r", "web", "evil.example", ""))])?)
+        for lists in saved {
+            save_cluster(PLACE.folders, lists)?
+            provide { Keeper.Live(PLACE.folders) } {
+                Keeper.start()
+                assert places() == "" && Keeper.known().boundary.len() == 1
+            }
+        }
+    }
+}
+
+test "review: there is only one way to write a release" {
+    let good = head_for("1.2.3", "program")
+    let file = signed(good, SEED, "program").to_str()?
+    let program = sha256_hex("program")
+    let taken: Vec<str> = []
+    for text in [
+        good.replace("\n", "\r\n"), good.replace("size 7", "size 07"), good.replace("size 7", "size +7"), good.replace("size 7", "size -7"), good.replace("size 7", "size 99999999999999999999"), good.replace("version 1.2.3", "version  1.2.3"),
+        good.replace("sha256 $program", "sha256 ${std.text.upper(program)}"), "nekyia release 1\nversion 1.2.3\nversion 1.2.3\nsize 7\nsha256 $program\n", "nekyia release 1\nprocessor arm64\nversion 1.2.3\nsize 7\nsha256 $program\n",
+    ] { if why_not(signed(text, SEED, "program"), test_key()) == "" { taken.push(text.clone()) } }
+    for old in ["=\nprogram"] { for new in ["=junk\nprogram", "= \nprogram", "=\r\nprogram", "\nprogram", "=\n\nprogram"] { if why_not(std.bytes.of_str(file.replace(old, new)), test_key()) == "" { taken.push(new.clone()) } } }
+    assert std.text.join(taken, " | ") == ""
+}
+
+fn health_of(version: str, served: u64, open: bool) -> StatusReport { StatusReport { v: 1, ok: true, version: version.clone(), running_seconds: 1, routes_served: served, routes_not_served: 0, ports: [DoorReport { port: 80, protocol: "http", open, address: "" }], boundary: [], certificates: [], cluster: "", paused: .None, changes_left: .None, change_limit: 10, faults: [], more_faults: 0 } }
+
+test "review: a new version is healthy only with every port and every route" {
+    let before = health_of("0.1.0", 2, true)
+    assert missing_in(.Some(health_of("0.2.0", 2, true)), "0.2.0", .Some(before.clone())).is_none()
+    for (now, version) in [(health_of("0.1.0", 2, true), "0.2.0"), (health_of("0.2.0", 1, true), "0.2.0"), (health_of("0.2.0", 2, false), "0.2.0")] { assert missing_in(.Some(now.clone()), version, .Some(before.clone())).is_some() }
+    assert missing_in(.None, "0.2.0", .Some(before)).is_some() && missing_in(.None, "0.2.0", .None).is_some()
+}
+
+test "review: during the emergency stop, and without a version before, nothing goes back" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, Machine([]) } {
+        installed("0.2.0")?
+        assert twice() { c => try rollback_program(c) }?.code == "NO_VERSION_BEFORE"
+        std.sys.write_text(SPARE, "0.1.0")?
+        std.sys.write_text("$DATA/paused.json", "")?
+        assert twice() { c => try rollback_program(c) }?.code == "CHANGES_PAUSED"
+        assert twice() { c => try upgrade_program("/x", c) }?.code == "CHANGES_PAUSED"
+        assert twice() { c => try restore_state("/x", c) }?.code == "CHANGES_PAUSED"
+        assert !calls().contains("systemctl") && std.sys.Fs.read_text(PROGRAM)? == "0.2.0"
+    }
+}
+
+test "review: a version that does not answer is taken back with its state" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, Machine([]) } {
+        installed("0.2.0")?
+        std.sys.write_text(SPARE, "0.1.0")?
+        let answer = twice() { c => try rollback_program(c) }?
+        assert answer.code == "UPGRADE_FAILED" && std.sys.Fs.read_text(PROGRAM)? == "0.2.0"
+        assert std.sys.Fs.read_text(SPARE)? == "0.1.0" && std.sys.Fs.read_text("$DATA/gateway.yaml")? == "names of now"
+    }
+}
+
+test "review: an emergency stop that starts during an upgrade stays on when the upgrade fails" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, Machine([]) } {
+        installed("0.2.0")?
+        save_state()?
+        // While the new version has 30 seconds to answer, somebody stops all changes.
+        std.sys.write_text("$DATA/paused.json", "{\"time\":\"2026-01-01T00:00:00Z\",\"user\":\"agent\"}")?
+        put_state_back()?
+        assert read_pause(DATA).is_some()
+    }
+}
+
+/// Whether the names of the owner still exist, in use or in the copy.
+fn has_names() -> bool needs { std.sys.Fs } { ["$STATE_BEFORE/data", DATA].any { f => (std.sys.Fs.read_text("$f/gateway.yaml") ?? "") == "names of now" } }
+
+test "review: when the copy cannot be put back, trying again does not destroy it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live } {
+        installed("0.2.0")?
+        std.sys.write_text(SPARE, "0.1.0")?
+        // The disk is full at the moment that the state is put back.
+        provide { Machine(["cp -a $STATE_BEFORE/data"]) } { assert twice() { c => try rollback_program(c) }?.code == "UPGRADE_FAILED" }
+        assert has_names()
+        // The copy stopped halfway and left an empty folder. The owner tries again.
+        std.sys.Fs.make_dir_all(DATA)?
+        provide { Machine([]) } { let _ = twice() { c => try rollback_program(c) }? }
+        assert has_names()
+    }
+}
+
+test "review: after a power failure during an upgrade, rollback still finds the version before" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, Machine([]) } {
+        installed("0.1.0")?
+        // The steps of `change_program` until the new program is in its place. Then the power fails.
+        put_program(PROGRAM, "$SPARE.old")?
+        save_state()?
+        std.sys.write_text("/candidate", "0.2.0")?
+        put_program("/candidate", PROGRAM)?
+        let preview = said_by() { => try rollback_program("") }?
+        assert preview.ok && preview.effects is .Some(e) && e.target == "0.1.0"
+    }
+}
+
+test "review: uninstall says so when Traefik does not come back, also the second time" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live } {
+        installed("0.1.0")?
+        std.sys.write_text(TRAEFIK_OFF, "disable+: [traefik]")?
+        provide { Machine(["systemctl restart k3s"]) } { assert twice() { c => try uninstall_service(false, c) }?.code == "UNINSTALL_FAILED" }
+        // The answer says: sudo nekyia uninstall.
+        std.sys.Fs.remove("/calls")?
+        provide { Machine([]) } {
+            let again = twice() { c => try uninstall_service(false, c) }?
+            assert calls().contains("systemctl restart k3s") || !again.ok || again.warnings.any({ w => w.contains("Traefik") })
+        }
+    }
+}
+
+test "review: uninstall leaves a Traefik alone that Nekyia did not turn off" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, Machine([]) } {
+        installed("0.1.0")?
+        assert twice() { c => try uninstall_service(false, c) }?.changed
+        assert !calls().contains("k3s") && !std.sys.Fs.exists(PROGRAM)? && !std.sys.Fs.exists(UNIT)? && std.sys.Fs.exists("$DATA/gateway.yaml")?
+        assert std.sys.Fs.exists(ROUTES)?
+    }
+}
+
+test "review: uninstall works with the cluster off, and says what stays behind" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, Machine(["k3s kubectl"]) } {
+        installed("0.1.0")?
+        std.sys.write_text("$DATA/cluster.json", std.json.encode(ClusterAccess { server: "https://127.0.0.1:6443", ca: "x", token: "secret-token" }))?
+        let answer = twice() { c => try uninstall_service(false, c) }?
+        assert answer.changed && answer.warnings.any({ w => w.contains("still in the cluster") })
+        assert !std.sys.Fs.exists(PROGRAM)? && !std.sys.Fs.exists("$DATA/cluster.json")?
+    }
+}
+
+/// A backup folder with a boundary of its own.
+fn backup_with(version: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/backups/one/data")?
+    std.sys.write_text("/backups/one/data/gateway.yaml", boundary_text(Id { space: "default", name: "nekyia" }, [new_listener(.Http, "*.wide.example", 80)]))?
+    std.sys.write_text("/backups/one/nekyia-backup.json", "{\"v\":1,\"version\":\"$version\",\"time\":\"2026-01-01T00:00:00Z\"}")?
+}
+
+test "review: a backup without a clear version is refused" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, Machine([]) } {
+        installed("0.1.0")?
+        let taken: Vec<str> = []
+        for version in ["99.0.0", "99.0", "", "new"] {
+            backup_with(version)?
+            let answer = said_by() { => try restore_state("/backups/one", "") }?
+            if answer.code != "BACKUP_FAILED" { taken.push(version.clone()) }
+        }
+        assert std.text.join(taken, " | ") == ""
+    }
+}
+
+test "review: a restore that fails brings back what was there" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, Machine([]) } {
+        installed("0.1.0")?
+        backup_with("0.1.0")?
+        // Nothing answers here, so the restore is not healthy.
+        let answer = twice() { c => try restore_state("/backups/one", c) }?
+        assert answer.code == "BACKUP_FAILED" && std.sys.Fs.read_text("$DATA/gateway.yaml")? == "names of now"
+    }
+}
