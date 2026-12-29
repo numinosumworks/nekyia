@@ -1,0 +1,33 @@
+apiVersion: v1
+kind: Namespace
+metadata: {name: nekyia-system}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: nekyia, namespace: nekyia-system}
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: Secret
+metadata: {name: nekyia, namespace: nekyia-system, annotations: {kubernetes.io/service-account.name: nekyia}}
+type: kubernetes.io/service-account-token
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: nekyia}
+rules:
+- {apiGroups: [gateway.networking.k8s.io], resources: [gatewayclasses, gateways, httproutes, tlsroutes, referencegrants], verbs: [get, list]}
+- {apiGroups: [gateway.networking.k8s.io], resources: [gatewayclasses/status, gateways/status, httproutes/status, tlsroutes/status], verbs: [patch]}
+- {apiGroups: [""], resources: [services, namespaces], verbs: [get, list]}
+- {apiGroups: [discovery.k8s.io], resources: [endpointslices], verbs: [get, list]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: nekyia}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: nekyia}
+subjects: [{kind: ServiceAccount, name: nekyia, namespace: nekyia-system}]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata: {name: nekyia}
+spec: {controllerName: numinosumworks.github.io/nekyia}

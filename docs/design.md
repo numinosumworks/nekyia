@@ -84,7 +84,7 @@ Blood’s encryption is not audited, so it must never face the internet (BL4). I
 Nekyia reads certificates from one folder that the owner chooses, and uses a new one without a restart. [Sigillum](https://github.com/numinosumworks/sigillum) can put them there, and so can the owner or any other tool (L3).
 
 - **Before it uses a new certificate,** Nekyia checks that the key belongs to it, that it fits the names and that it has not expired. If something is wrong, the old one stays in use.
-- **Private keys** are readable only by Nekyia and by the program that writes them. No tool shows them, and they never appear in the log or a report.
+- **Private keys** are readable only by Nekyia and by the program that writes them. The folder belongs to the group `nekyia-keys`, which only the service has. Agents are in the group `nekyia`, and that one opens nothing secret. No tool shows them, and they never appear in the log or a report.
 - **One wildcard certificate,** such as `*.home.example`, is enough for all services. Public lists of certificates then do not show which services exist.
 
 ### Where routes come from
@@ -125,7 +125,7 @@ The owner uses `sudo` on the server, as in Tinctura. These are commands and no t
 | --- | --- |
 | `sudo nekyia allow NAME` and `disallow NAME` | Widens or narrows the boundary, such as `*.home.example` |
 | `sudo nekyia https on` and `off` | Lets Nekyia open encrypted traffic, with a warning about Blood’s encryption |
-| `sudo nekyia connect` | Connects a Kubernetes cluster |
+| `sudo nekyia connect` | Connects the k3s on this server, or with `--config FILE` [another cluster](clusters.md) |
 | `sudo nekyia resume` | Lifts the emergency stop |
 | `sudo nekyia limit NUMBER` | Sets how many changes an hour are possible |
 | `sudo nekyia upgrade` and `rollback` | Changes the version |

@@ -80,6 +80,23 @@ The list from [the design](../design.md). A box is ticked only after the command
 | Nekyia does not announce new versions yet | That needs downloads, which come later |
 | An encrypted connection for an unknown name just closes, without an alert | The official Gateway API tests ask for it |
 | A certificate without names is reported and not used | Nobody could say for which name it was made |
+| The token in `connect --config FILE` is that of Nekyia's own account, from `docs/cluster-account.yaml`. Nekyia does not make the account with the rights of somebody else | The agreement says that each work has an account with only the rights it needs. An administrator's token would lie in Nekyia's data folder |
+
+## Agreement between the works (L8)
+
+The owner approved [the agreement](https://github.com/numinosumworks/.github/blob/docs/works-together/blood/compatibility.md) on 2026-12-29. It was compared with everything here that concerns Nekyia.
+
+| Part | What was different | Now | Test |
+|---|---|---|---|
+| Private keys | The certificates folder was open for the group `nekyia`, in which agents are | Only for `nekyia-keys`, which only the service has. New files get that group by themselves | `tools/install-test.py` tries to read a key as an agent, before and after an upgrade and a rollback |
+| `connect --config FILE` | Did not exist | Reads address, authority and token from a kubectl configuration, see [clusters](../clusters.md) | `src/connect_tests.blood`, `tools/fake-cluster-test.py` as root and as another user, `tools/cluster-test.py` |
+| Own name on fields in the cluster | Status and account carried the name of the tool that wrote them | `fieldManager=nekyia` | `tools/fake-cluster-test.py`, `tools/cluster-test.py` |
+| Answers | `nekyia version` had no `v` | It has | `src/main_tests.blood` |
+| Exit status | `serve` ended with 1 after a fault of the network, and 1 is only for `doctor` | It ends with 2 | None, because the test cannot cause this fault |
+
+No difference was found in places, ports, commands, codes, previews, the socket, the file for k3s, names with `numinosumworks.github.io/` and the order of starting. One question is open: how Sigillum reaches its own folder, in [decision 0008](../adr/0008-reach-the-certificates-folder.md).
+
+**Not tested yet:** a real certificate from Sigillum and a real Rubedo, because neither exists yet.
 
 ## Blocked
 

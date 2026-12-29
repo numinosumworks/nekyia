@@ -11,6 +11,8 @@ pub struct ClusterAccess {
     /// The address of this server, for the status of Gateways.
     @std.Json(omit_empty)
     address: str = "",
+    /// It came with `connect --config`, so Nekyia did not make the account and never removes it.
+    is_given: bool = false,
 }
 
 const CLUSTER_FILE: str = "cluster.json"
@@ -137,7 +139,7 @@ priv struct ClusterAnswer { status: u16, body: Vec<u8> }
 priv fn send_to_cluster(access: ClusterAccess, path: str, patch: Option<str>) -> ClusterAnswer needs { http.Client } fails { Unreachable } {
     try {
         let request = http.ClientRequest.get("${access.server}$path")
-        if patch is .Some(body) { request = http.ClientRequest.patch("${access.server}$path").with_header("Content-Type", "application/merge-patch+json")?.with_bytes_body(std.bytes.of_str(body)) }
+        if patch is .Some(body) { request = http.ClientRequest.patch("${access.server}$path?fieldManager=nekyia").with_header("Content-Type", "application/merge-patch+json")?.with_bytes_body(std.bytes.of_str(body)) }
         let sent = request.with_bearer(access.token)?.with_timeout(http.ClientTimeout { connect_ms: 3000, headers_ms: 10_000, total_ms: 15_000, idle_ms: 5000 }).with_max_response_bytes(MAX_LIST)
         let answer = http.Client.execute(sent)?
         ClusterAnswer { status: answer.status, body: answer.bytes().to_vec() }

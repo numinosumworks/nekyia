@@ -125,7 +125,7 @@ These need `sudo`, and no agent can use them. They are not in the list over MCP.
 | `sudo nekyia allow NAME [--confirm VALUE]` | Allows a name, such as `*.home.example`. Shows a preview first |
 | `sudo nekyia disallow NAME [--confirm VALUE]` | Takes a name away. Its routes are no longer served. Shows a preview first |
 | `sudo nekyia https on\|off [--confirm VALUE]` | Turns HTTPS with certificates from the folder on or off. Shows a preview first |
-| `sudo nekyia connect [--confirm VALUE]` | Reads routes from the k3s on this server, and turns its Traefik off. Shows a preview first |
+| `sudo nekyia connect [--config FILE] [--confirm VALUE]` | Reads routes from the k3s on this server, and turns its Traefik off. With `--config`, reads them from the cluster in that kubectl configuration instead, see [clusters](clusters.md). Shows a preview first |
 | `sudo nekyia resume` | Ends the emergency stop |
 | `sudo nekyia limit NUMBER` | Sets how many changes agents can make in an hour |
 | `sudo nekyia install` | Makes Nekyia a service of the system. `install.sh` runs this |

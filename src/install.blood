@@ -21,6 +21,10 @@ const RESTORE_FROM: str = "/var/lib/nekyia-restore"
 /// a service that was taken over could put a link there and let root write elsewhere.
 const SYSTEM_LOGS: str = "/var/log/nekyia"
 const SYSTEM_LOG: str = "system-changes.log"
+const KEYS: str = "/etc/nekyia/certificates"
+/// The group that may read private keys. Agents are in the group `nekyia`, so that one may not. Only
+/// the service has this group, through its unit, and nobody is a member of it.
+const KEYS_GROUP: str = "nekyia-keys"
 /// How long a new version has until it answers.
 const HEALTHY_NS: u64 = 30_000_000_000
 const SYSTEM_NS: u64 = 120_000_000_000
@@ -46,6 +50,7 @@ StartLimitBurst=4
 [Service]
 User=nekyia
 Group=nekyia
+SupplementaryGroups=nekyia-keys
 ExecStart=/usr/local/bin/nekyia serve
 Restart=always
 RestartSec=1
@@ -99,6 +104,8 @@ fn run_system(program: str, args: Vec<str>) -> str needs { std.sys.Process } fai
 }
 
 fn has_user() -> bool needs { std.sys.Process } { (run_system("getent", ["passwd", "nekyia"]) ?? "") != "" }
+
+fn has_group(name: str) -> bool needs { std.sys.Process } { (run_system("getent", ["group", name.clone()]) ?? "") != "" }
 
 fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
 
@@ -356,7 +363,9 @@ fn install_service() -> str needs { std.sys.Process, std.sys.Fs, std.sys.Unix, s
         let _ = run_system("install", ["-d", "-m", "0700", "-o", "nekyia", "-g", "nekyia", DATA])?
         let _ = run_system("install", ["-d", "-m", "0755", "/etc/nekyia", ROUTES])?
         let _ = run_system("install", ["-d", "-m", "0750", "-o", "root", "-g", "root", SYSTEM_LOGS])?
-        let _ = run_system("install", ["-d", "-m", "0750", "-g", "nekyia", "/etc/nekyia/certificates"])?
+        if !has_group(KEYS_GROUP) { let _ = run_system("groupadd", ["--system", KEYS_GROUP])? }
+        // The 2 gives new files the group of the folder.
+        let _ = run_system("install", ["-d", "-m", "2750", "-o", "root", "-g", KEYS_GROUP, KEYS])?
         put_program(std.sys.Process.self_path()?, PROGRAM)?
         write_unit(SERVICE)?
         log_system(effects, "")
@@ -478,13 +487,16 @@ fn wait_for_traefik() needs { std.sys.Process, std.sys.Clock } fails { Refused }
 }
 
 fn uninstall_service(with_data: bool, confirm: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Refused } {
-    let has_cluster = read_access(DATA).is_some()
+    let access = read_access(DATA)
+    let has_cluster = access.is_some()
+    let is_own_account = if access is .Some(a) { !a.is_given } else { false }
     let traefik = exists(TRAEFIK_OFF) || exists(TRAEFIK_WAITS)
     let has_service = exists(UNIT) || exists(PROGRAM)
     let has_data = with_data && (exists(DATA) || exists("/etc/nekyia") || exists(SYSTEM_LOGS))
     let effects = Effects { action: UNINSTALL, target: "nekyia", lines: [] }
     if has_service { effects.lines.push("Stops Nekyia and removes its program and its service. No route is served any more") }
-    if has_cluster { effects.lines.push("Removes the account nekyia and the GatewayClass nekyia from the cluster. Gateways and routes stay") }
+    if has_cluster && !is_own_account { effects.lines.push("Forgets the cluster. The account that Nekyia used there stays") }
+    if is_own_account { effects.lines.push("Removes the account nekyia and the GatewayClass nekyia from the cluster. Gateways and routes stay") }
     if traefik { effects.lines.push("Turns Traefik on again: removes $TRAEFIK_OFF and restarts k3s") }
     if has_data { effects.lines.push("Deletes $DATA, /etc/nekyia and $SYSTEM_LOGS, with all routes, allowed names, certificates and logs. This cannot be undone") } else if has_service { effects.lines.push("Keeps $DATA, /etc/nekyia and $SYSTEM_LOGS") }
     if has_service && !has_data && exists(UNFINISHED) { effects.lines.push("Keeps ${good_copy()}, because the last upgrade, rollback or restore was cut off") }
@@ -492,7 +504,7 @@ fn uninstall_service(with_data: bool, confirm: str) -> str needs { std.sys.Proce
     if unless_confirmed(effects, [], if with_data { "uninstall --with-data" } else { UNINSTALL }, confirm) is .Some(preview) { return preview }
     let warnings: Vec<str> = []
     with_log(effects, "UNINSTALL_FAILED", "sudo nekyia uninstall") { => try {
-        if has_cluster {
+        if is_own_account {
             forget_cluster() catch { Refused { cause, .. } => warnings.push("$cause, so its account nekyia is still in the cluster") }
         }
         // Stopped before Traefik starts, so that the ports are free, and before root removes something
@@ -511,7 +523,7 @@ fn uninstall_service(with_data: bool, confirm: str) -> str needs { std.sys.Proce
             for f in copies_before() { let _ = run_system("rm", ["-r", "-f", f.clone()])? }
             if has_user() { let _ = run_system("userdel", ["nekyia"])? }
             // The group outlives its user while an agent is a member.
-            if (run_system("getent", ["group", "nekyia"]) ?? "") != "" { let _ = run_system("groupdel", ["nekyia"])? }
+            for g in ["nekyia", KEYS_GROUP] { if has_group(g) { let _ = run_system("groupdel", [g.clone()])? } }
         }
     } }?
     done_answer(effects, warnings)

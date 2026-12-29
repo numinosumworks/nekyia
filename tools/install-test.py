@@ -178,6 +178,32 @@ check("a user outside the group cannot use it", nekyia("status", user="stranger"
 run("usermod", "--append", "--groups", "nekyia", "agent")
 check("a user of the group can", nekyia("status", user="agent").get("ok") is True, nekyia("status", user="agent"))
 check("nobody else can read its data", run("ls", "/var/lib/nekyia", user="agent").returncode != 0 and run("ls", "/etc/nekyia/certificates", user="stranger").returncode != 0)
+# Private keys. The agent is in the group of the socket, and that must not open them.
+def agent_reads_keys():
+    """Which of the ways to a private key work for an agent."""
+    key = "/etc/nekyia/certificates/sigillum-1/privkey.pem"
+    ways = {"cat": ("cat", key), "list": ("ls", "/etc/nekyia/certificates"), "list inside": ("ls", os.path.dirname(key)), "copy": ("cp", key, "/tmp/stolen"),
+            "enter": ("sh", "-c", f"cd {os.path.dirname(key)} && cat privkey.pem"), "own key": ("cat", "/etc/nekyia/certificates/home.key"),
+            "write": ("sh", "-c", "echo x > /etc/nekyia/certificates/x.key"), "memory": ("cat", f"/proc/{main_pid}/environ"), "group": ("sg", "nekyia-keys", "-c", f"cat {key}")}
+    return [name for name, words in ways.items() if run(*words, user="agent").returncode == 0]
+
+
+def group_members(name):
+    return run("getent", "group", name).stdout.strip().split(":")[-1]
+
+
+KEYS = "/etc/nekyia/certificates"
+os.makedirs(KEYS + "/sigillum-1", exist_ok=True)
+for chain, key, host in ((KEYS + "/sigillum-1/fullchain.pem", KEYS + "/sigillum-1/privkey.pem", "keys.home.example"), (KEYS + "/home.crt", KEYS + "/home.key", "own.home.example")):
+    run("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "2", "-subj", "/CN=test", "-keyout", key, "-out", chain,
+        "-addext", f"subjectAltName=DNS:{host}", "-addext", "basicConstraints=critical,CA:FALSE")
+    # The mode that a program for certificates gives. The group comes from the folder.
+    os.chmod(key, 0o640)
+check("the certificates folder is for the group nekyia-keys", run("stat", "-c", "%G %a", KEYS).stdout.strip() == "nekyia-keys 2750", run("stat", "-c", "%G %a", KEYS).stdout)
+check("new keys get that group by themselves", run("stat", "-c", "%G", KEYS + "/sigillum-1/privkey.pem", KEYS + "/home.key").stdout.split() == ["nekyia-keys"] * 2, run("ls", "-lR", KEYS).stdout)
+check("an agent cannot read a private key in any way", agent_reads_keys() == [], agent_reads_keys())
+check("nobody is a member of the group for keys", run("getent", "group", "nekyia-keys").returncode == 0 and group_members("nekyia-keys") == "", run("getent", "group", "nekyia-keys").stdout)
+check("Nekyia itself uses both certificates", wait(lambda: {n for c in nekyia("status").get("certificates", []) for n in c["names"]} == {"keys.home.example", "own.home.example"}), nekyia("status"))
 for words in (("upgrade", "--file", "/x"), ("rollback",), ("uninstall",), ("backup", "/tmp"), ("restore", "/tmp"), ("install",)):
     answer = nekyia(*words, user="agent")
     check(f"an agent cannot run {words[0]}", answer.get("code") == "APPROVAL_NEEDED" and answer["next"][0]["action"].startswith("sudo nekyia " + words[0]), answer)
@@ -230,6 +256,8 @@ nekyia("resume")
 
 check("the owner takes a name away", confirmed("disallow", "old.example").get("changed"))
 answer = confirmed("rollback")
+main_pid = run("systemctl", "show", "--property=MainPID", "--value", "nekyia").stdout.strip()
+check("after an upgrade and a rollback, an agent still cannot read a key, and Nekyia can", agent_reads_keys() == [] and len(nekyia("status")["certificates"]) == 2, (agent_reads_keys(), nekyia("status")))
 check("rollback goes back to the version before", answer.get("changed") and version() == "0.1.0" and get() == (200, "hello"), answer)
 check("a name that was taken away stays away", "old.example" not in json.dumps(nekyia("status")["boundary"]), nekyia("status"))
 check("a second rollback goes forward again", confirmed("rollback").get("changed") and version() == "0.2.0")

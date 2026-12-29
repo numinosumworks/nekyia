@@ -15,7 +15,7 @@ OWNER = {
     "allow": "Allows a name, such as `*.home.example`. Shows a preview first",
     "disallow": "Takes a name away. Its routes are no longer served. Shows a preview first",
     "https": "Turns HTTPS with certificates from the folder on or off. Shows a preview first",
-    "connect": "Reads routes from the k3s on this server, and turns its Traefik off. Shows a preview first",
+    "connect": "Reads routes from the k3s on this server, and turns its Traefik off. With `--config`, reads them from the cluster in that kubectl configuration instead, see [clusters](clusters.md). Shows a preview first",
     "resume": "Ends the emergency stop",
     "limit": "Sets how many changes agents can make in an hour",
     "install": "Makes Nekyia a service of the system. `install.sh` runs this",

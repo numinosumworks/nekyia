@@ -112,12 +112,13 @@ You prepare these, and the owner runs them. Most show a preview first and need `
 | Allow a name, or take it away | `sudo nekyia allow '*.home.example'`, `sudo nekyia disallow NAME` |
 | Turn on HTTPS | `sudo nekyia https on` |
 | Use the routes of the k3s on this server, 1.37 or newer | `sudo nekyia connect`. It turns Traefik off, and the preview says which routes stop working |
+| Use the routes of another cluster, such as Rubedo | `sudo nekyia connect --config FILE`, with a kubectl configuration that has an address, an authority and the token of Nekyia's own account. Never read or show that file |
 | Change the version | `sudo nekyia upgrade --file PATH`. A version that is not healthy goes back by itself. `sudo nekyia rollback` goes back later, also after an upgrade that was cut off |
 | Save and put back | `sudo nekyia backup FOLDER`, `sudo nekyia restore FOLDER`. Certificates and keys are not in the backup |
 | Remove Nekyia | `sudo nekyia uninstall`. With `--with-data` it also deletes all routes and names, for good |
 | Read the system's log | `sudo journalctl --unit=nekyia --lines=50` |
 
-**HTTPS is only for the home network.** Its encryption is not audited, so ports 80 and 443 must never be forwarded from the internet. Certificates belong in `/etc/nekyia/certificates`, as `NAME.crt` with `NAME.key`, or in a folder with `fullchain.pem` and `privkey.pem`. The user `nekyia` must be able to read them. Never show or copy a private key.
+**HTTPS is only for the home network.** Its encryption is not audited, so ports 80 and 443 must never be forwarded from the internet. Certificates belong in `/etc/nekyia/certificates`, as `NAME.crt` with `NAME.key`, or in a folder with `fullchain.pem` and `privkey.pem`. The group `nekyia-keys` must be able to read them: `sudo chgrp nekyia-keys FILE` and `sudo chmod 0640 FILE`. Never give them to the group `nekyia`, never add anyone to `nekyia-keys`, and never show or copy a private key.
 
 ## When you are done
 

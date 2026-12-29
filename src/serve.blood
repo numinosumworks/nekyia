@@ -117,7 +117,7 @@ pub fn serve(options: ServeOptions) -> (u8, str) needs { Hub, Gate, Keeper, Cert
             traffic.join_ok()
         }
         // Without traffic, the program is of no use. The system starts it again.
-        if failed { return (1, failure("TRAFFIC_STOPPED", "The network gave an error that Nekyia cannot handle", Step { action: "report", needs: "read" })) }
+        if failed { return (2, failure("TRAFFIC_STOPPED", "The network gave an error that Nekyia cannot handle", Step { action: "report", needs: "read" })) }
         log_event(Event { event: "stop", about: options.listen[0].clone() })
         (0, "{\"ok\":true}")
     } catch {

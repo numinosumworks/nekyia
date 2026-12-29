@@ -5,6 +5,7 @@ Use: python3 tools/fake-cluster-test.py PROGRAM
 
 It needs openssl, listens only on 127.0.0.1 and works in a temporary folder.
 """
+import base64
 import copy
 import http.server
 import json
@@ -56,6 +57,7 @@ objects = {
     "/apis/discovery.k8s.io/v1/endpointslices": ("EndpointSlice", "discovery.k8s.io/v1", []),
 }
 connections = set()
+managers = set()
 patches, asked = [], {"connections": 0, "requests": 0, "wrong": 0}
 trouble = {"kind": ""}
 lock = threading.Lock()
@@ -98,6 +100,8 @@ class Api(http.server.BaseHTTPRequestHandler):
         if not self.allowed():
             return
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.path, _, query = self.path.partition("?")
+        managers.add(query)
         parts = self.path.split("/")
         plural, name = parts[-3], parts[-2]
         with lock:
@@ -232,6 +236,7 @@ try:
     check("the route says so in the cluster", wait(lambda: reasons("httproutes", "files").get("Accepted") == ("True", "Accepted")), state("httproutes", "files"))
     check("a route outside the boundary is not served, and says so", get("far.other.example") == 404 and reasons("httproutes", "far").get("Accepted") == ("False", "OutsideBoundary"), state("httproutes", "far"))
     check("the Gateway and its class are ready", reasons("gateways", "home").get("Programmed") == ("True", "Programmed") and reasons("gatewayclasses", "nekyia").get("Accepted") == ("True", "Accepted"), state("gateways", "home"))
+    check("Nekyia signs every status with its own name", managers == {"fieldManager=nekyia"}, managers)
     check("a status is a merge patch", all(kind == "application/merge-patch+json" for _, kind, _ in patches))
     count, before = len(patches), dict(asked)
     time.sleep(10)
@@ -298,7 +303,35 @@ try:
     check("a damaged copy is not used", get("evil.home.example") == 404)
     check("the routes come from the cluster again", wait(lambda: get("late.home.example") == 503))
 
-    texts = [text, json.dumps(tool("status")), json.dumps(tool("routes")), json.dumps(tool("report")), open(os.path.join(folder, "log")).read()]
+    # The same cluster, from a configuration of kubectl, as Rubedo gives one.
+    os.remove(os.path.join(data, "cluster.json"))
+    check("without its access, there is no cluster", wait(lambda: "cluster" not in tool("status")), tool("status"))
+    config = os.path.join(folder, "kube config.yaml")
+    authority = base64.b64encode(open(os.path.join(folder, "good-ca.pem"), "rb").read()).decode()
+    with open(config, "w") as file:
+        file.write(f"""apiVersion: v1
+kind: Config
+current-context: home
+contexts: [{{name: home, context: {{cluster: c, user: u}}}}]
+clusters: [{{name: c, cluster: {{server: "https://127.0.0.1:{API}", certificate-authority-data: {authority}}}}}]
+users: [{{name: u, user: {{token: {TOKEN}}}}}]
+""")
+    answers = [tool("connect", "--config", config)]
+    if os.getuid() == 0:
+        check("the preview gives the whole command", answers[0]["next"][0]["action"] == f"connect --config '{config}' --confirm {answers[0]['confirm']}", answers)
+        check("and changes nothing", not os.path.exists(os.path.join(data, "cluster.json")))
+        answers.append(tool("connect", "--config", config, "--confirm", answers[0]["confirm"]))
+        check("connect --config connects", answers[1].get("changed") and wait(lambda: tool("status").get("cluster") == "connected"), answers)
+        with lock:
+            objects[f"/apis/{GATEWAY}/httproutes"][2][0]["spec"]["hostnames"] = ["config.home.example"]
+        check("and serves its routes", wait(lambda: get("config.home.example") == 503))
+        check("a second time, nothing changes", not tool("connect", "--config", config).get("effects"))
+        answers.append(tool("connect", "--config", os.path.join(folder, "good.key")))
+        check("another file is refused", answers[2].get("code") == "CLUSTER_NOT_SUITABLE" and "PRIVATE" not in str(answers[2]), answers[2])
+    else:
+        check("only the owner can connect, with the whole command", answers[0].get("code") == "APPROVAL_NEEDED" and answers[0]["next"][0]["action"] == f"sudo nekyia connect --config '{config}'", answers)
+
+    texts = [text, json.dumps(answers), json.dumps(tool("status")), json.dumps(tool("routes")), json.dumps(tool("report")), open(os.path.join(folder, "log")).read()]
     check("no token in answers, logs and saved routes", not any(TOKEN in t for t in texts))
     check("no notes of the cluster in saved routes", "secret-in-a-note" not in text)
 finally:

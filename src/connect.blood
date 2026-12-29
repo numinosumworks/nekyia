@@ -165,7 +165,7 @@ fn make_account(server: str) -> ClusterAccess needs { std.sys.Process, std.sys.F
     let file: str = "/run/nekyia-connect.yaml"
     std.sys.write_text(file, ACCOUNT) catch { std.sys.IoError { .. } => fail cannot_change(file) }
     defer std.sys.Fs.remove(file) ?? ()
-    let _ = kubectl(["apply", "--filename=$file"])?
+    let _ = kubectl(["apply", "--server-side", "--field-manager=nekyia", "--filename=$file"])?
     for _ in 0..20 {
         let secret = read_kubectl<TokenSecret>(["get", "secret", "nekyia", "--namespace=$ACCOUNT_SPACE", "--output=json"])?
         if plain_of(secret, "token") is .Some(token) && plain_of(secret, "ca.crt") is .Some(ca) { return ClusterAccess { server: server.clone(), ca, token, address } }
@@ -213,13 +213,88 @@ fn k3s_server() -> str needs { std.sys.Fs } fails { Refused } {
     fail Refused { code: "CLUSTER_NOT_SUITABLE", cause: "$K3S_ACCESS does not say where the cluster answers", next: [Step { action: "sudo systemctl restart k3s", needs: "owner" }] }
 }
 
+/// Finds out with an empty preview whether Nekyia runs, who asks, and whether changes are possible now.
+/// Returns the refusal, or nothing.
+fn probe_connect(socket: str) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let probe = ClusterAccess { server: "https://127.0.0.1:1", ca: "-----BEGIN CERTIFICATE-----", token: "none" }
+    let (code, answer) = ask_tool(socket, ToolCall { tool: CONNECT, args: std.json.encode(probe) })
+    if code != 0 { answer } else { "" }
+}
+
+/// The part of the kind `kind` with this name in a configuration of kubectl.
+fn named_part(doc: yaml.Doc, root: yaml.NodeId, list: str, name: str, kind: str) -> yaml.NodeId fails { Unfit } {
+    for one in list_at(doc, root, list) {
+        if name == "" || text_at(doc, one, "name") != name { continue }
+        if child(doc, one, kind) is .Some(part) { return part }
+    }
+    fail Unfit { why: "it does not say which $kind to use" }
+}
+
+/// How to reach a cluster, from a configuration of kubectl. No reason may hold a part of the file,
+/// because that could be the token.
+fn access_in(text: str, folder: str) -> ClusterAccess needs { std.sys.Fs } fails { Unfit } {
+    let doc = try { yaml.parse_all_with(text, yaml.Options { allow_duplicate_keys: false, max_input_bytes: MAX_ROUTE_FILE, max_depth: 64, max_nodes: 100_000 })? } catch { yaml.Error { line, .. } => fail Unfit { why: "line $line is not valid YAML" } }
+    let .Some(root) = doc.doc_root(0) else { fail Unfit { why: "it is empty" } }
+    let context = named_part(doc, root, "contexts", text_at(doc, root, "current-context"), "context")?
+    let cluster = named_part(doc, root, "clusters", text_at(doc, context, "cluster"), "cluster")?
+    let user = named_part(doc, root, "users", text_at(doc, context, "user"), "user")?
+    let token = text_at(doc, user, "token")
+    if token == "" { fail Unfit { why: "it has no token, and Nekyia signs in with nothing else" } }
+    let coded = text_at(doc, cluster, "certificate-authority-data")
+    let file = text_at(doc, cluster, "certificate-authority")
+    if coded == "" && file == "" { fail Unfit { why: "it has no certificate of an authority, so the token could reach another server" } }
+    let ca: str = if coded != "" {
+        try { std.text.from_utf8(std.enc.base64_decode_vec(coded, .Standard)?)? } catch { std.Malformed { .. } => fail Unfit { why: "the certificate of the authority is damaged" } }
+    } else {
+        std.sys.Fs.read_text(if file.starts_with("/") { file } else { "$folder/$file" }) catch { std.sys.IoError { .. } | std.Malformed { .. } => fail Unfit { why: "the file with the certificate of the authority cannot be read" } }
+    }
+    let server = text_at(doc, cluster, "server")
+    if server.ends_with("/") { server = server[..server.len() - 1].clone() }
+    // The status of Gateways shows an address of this server, when the cluster runs here.
+    let host = if server.starts_with("https://") { until(server[8..], ":") } else { "" }
+    let is_here = !host.starts_with("127.") && local_addresses(std.sys.Fs.read_text("/proc/net/fib_trie") ?? "").contains(host)
+    let access = ClusterAccess { server, ca: ca.trim().clone(), token, address: if is_here { host } else { "" }, is_given: true }
+    if !is_usable(access) { fail Unfit { why: "its address must be https://NAME:PORT, and its authority a certificate in PEM" } }
+    access
+}
+
+fn read_kube_config(file: str) -> ClusterAccess needs { std.sys.Fs } fails { Refused } {
+    try {
+        if std.sys.Fs.stat(file)?.len > MAX_ROUTE_FILE { fail Unfit { why: "it is larger than 1 MB" } }
+        access_in(std.sys.Fs.read_text(file)?, std.path.parent(file) ?? ".")?
+    } catch {
+        Unfit { why, .. } => fail not_usable(file, why),
+        std.sys.IoError { .. } | std.Malformed { .. } => fail not_usable(file, "it cannot be read"),
+    }
+}
+
+fn not_usable(file: str, why: str) -> Refused {
+    Refused { code: "CLUSTER_NOT_SUITABLE", cause: "The file ${quoted(file)} cannot be used: $why", next: [Step { action: "sudo nekyia connect --config FILE, with a kubectl configuration that has an address, an authority and a token", needs: "owner" }] }
+}
+
+/// Runs `sudo nekyia connect --config FILE`, for any cluster with the Gateway API. It changes nothing in
+/// the cluster. The running Nekyia decides who may do this, and makes the preview.
+fn connect_with(socket: str, file: str, confirm: str) -> str needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Refused } {
+    let command = "$CONNECT --config ${shell_word(file)}"
+    let answer = probe_connect(socket)
+    if answer == "" { answer = ask_tool(socket, ToolCall { tool: CONNECT, args: std.json.encode(read_kube_config(file)?), confirm: confirm.clone() }).1 }
+    let a = std.json.decode<ChangeAnswer>(answer) catch { std.json.Bad { .. } => return answer }
+    if a.code == "APPROVAL_NEEDED" {
+        a.next = [Step { action: "sudo nekyia $command", needs: "owner" }]
+        return std.json.encode(a)
+    }
+    if a.confirm == "" { return answer }
+    a.next = [Step { action: "$command --confirm ${a.confirm}", needs: "owner" }]
+    a.warnings.push("Use the token of an account that can do no more than docs/cluster-account.yaml says. Nekyia cannot check that, and it keeps the token")
+    a.warnings.push("This server must reach the pods of the cluster, as its nodes do")
+    std.json.encode(a)
+}
+
 /// Runs `sudo nekyia connect`. It works with the rights of whoever runs it, and only the running Nekyia decides
 /// whether that is the owner.
 fn connect_cluster(socket: str, confirm: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Refused } {
-    // An empty preview finds out whether Nekyia runs, who asks, and whether changes are possible now.
-    let probe = ClusterAccess { server: "https://127.0.0.1:1", ca: "-----BEGIN CERTIFICATE-----", token: "none" }
-    let (code, answer) = ask_tool(socket, ToolCall { tool: CONNECT, args: std.json.encode(probe) })
-    if code != 0 { return answer }
+    let refusal = probe_connect(socket)
+    if refusal != "" { return refusal }
     let server = k3s_server()?
     let status = std.json.decode<StatusReport>(ask_tool(socket, ToolCall { tool: "status" }).1) catch { std.json.Bad { .. } => fail not_safe() }
     let versions = kubectl(["get", "customresourcedefinitions", "tlsroutes.gateway.networking.k8s.io", "--ignore-not-found", "--output=jsonpath={.spec.versions[*].name}"])?
@@ -252,9 +327,10 @@ fn connect_cluster(socket: str, confirm: str) -> str needs { std.sys.Process, st
 }
 
 fn run_connect(options: ToolOptions) -> (u8, str) needs { std.sys.Process, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WrongUse } {
-    let w = read_words(options.rest, ["--confirm"], [])?
+    let w = read_words(options.rest, ["--confirm", "--config"], [])?
     if !w.plain.is_empty() { fail WrongUse {} }
-    let answer = try { connect_cluster(options.socket, w.values.lookup("--confirm") ?? "")? } catch { Refused { code, cause, until, next } => refused(Refused { code, cause, until, next }) }
+    let confirm = w.values.lookup("--confirm") ?? ""
+    let answer = try { if w.values.lookup("--config") is .Some(file) { connect_with(options.socket, file, confirm)? } else { connect_cluster(options.socket, confirm)? } } catch { Refused { code, cause, until, next } => refused(Refused { code, cause, until, next }) }
     let is_ok = (std.json.decode<AnyAnswer>(answer) ?? AnyAnswer { ok: false }).ok
     (if is_ok { 0 } else { 2 }, if options.json || !is_ok { answer } else { answer_text(CONNECT, answer, options.socket) ?? answer })
 }

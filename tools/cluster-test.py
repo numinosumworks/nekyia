@@ -6,6 +6,7 @@ Use: sudo python3 tools/cluster-test.py PROGRAM
 Only for a throwaway machine with k3s as a service: it changes the cluster and restarts it. It uses
 ports 80 and 443 on 127.0.0.1.
 """
+import base64
 import json
 import os
 import shutil
@@ -202,6 +203,24 @@ spec: {gatewayClassName: nekyia, listeners: [{name: http, port: 80, protocol: HT
     check("when it is back, Nekyia connects by itself", wait(lambda: nekyia("status")["cluster"] == "connected", 120), nekyia("status"))
     kubectl("apply", "-f", "-", text=route("new", "new.home.example"))
     check("and uses new routes", wait(lambda: get("new.home.example")[0] == 200, 30), get("new.home.example"))
+
+    # The same cluster again, with the account from the documents and a configuration of kubectl.
+    os.remove(os.path.join(data, "cluster.json"))
+    check("without its access, there is no cluster", wait(lambda: "cluster" not in nekyia("status")), nekyia("status"))
+    kubectl("apply", "--server-side", "--field-manager=nekyia", "-f", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "docs", "cluster-account.yaml"))
+    secret = json.loads(kubectl("get", "secret", "nekyia", "-n", "nekyia-system", "-o", "json"))["data"]
+    config = os.path.join(folder, "config.yaml")
+    with open(config, "w") as file:
+        json.dump({"apiVersion": "v1", "kind": "Config", "current-context": "home", "contexts": [{"name": "home", "context": {"cluster": "c", "user": "u"}}],
+                   "clusters": [{"name": "c", "cluster": {"server": "https://127.0.0.1:6443", "certificate-authority-data": secret["ca.crt"]}}],
+                   "users": [{"name": "u", "user": {"token": base64.b64decode(secret["token"]).decode()}}]}, file)
+    answer = confirmed("connect", "--config", config)
+    check("connect --config connects with the account from the documents", answer.get("changed") and wait(lambda: nekyia("status").get("cluster") == "connected"), answer)
+    kubectl("apply", "-f", "-", text=route("config", "config.home.example"))
+    check("and serves its routes", wait(lambda: get("config.home.example")[0] == 200, 30), get("config.home.example"))
+    check("Nekyia signs the status with its own name", wait(lambda: reasons("config").get("Accepted") == "Accepted") and "nekyia" in [f["manager"] for f in json.loads(kubectl("get", "httproute", "config", "-o", "json", "--show-managed-fields"))["metadata"]["managedFields"] if f.get("subresource") == "status"], kubectl("get", "httproute", "config", "-o", "json", "--show-managed-fields"))
+    account = json.loads(kubectl("get", "clusterrole", "nekyia", "-o", "json", "--show-managed-fields"))["metadata"]["managedFields"]
+    check("and the account in the cluster", {f["manager"] for f in account} == {"nekyia"}, account)
 
     token = json.load(open(os.path.join(data, "cluster.json")))["token"]
     said += [json.dumps(nekyia(*words)) for words in (("status",), ("routes",), ("doctor",), ("undo",))]

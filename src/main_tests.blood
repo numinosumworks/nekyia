@@ -1,5 +1,5 @@
 namespace nekyia
 
 test "version is valid json" {
-    assert version_json() == "{\"ok\":true,\"name\":\"nekyia\",\"version\":\"0.1.0\"}"
+    assert version_json() == "{\"v\":1,\"ok\":true,\"name\":\"nekyia\",\"version\":\"0.1.0\"}"
 }

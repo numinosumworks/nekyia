@@ -19,7 +19,7 @@ Every answer that is not `ok` has a fixed code, a plain cause and what to do nex
 | `HTTPS_NOT_SAFE` | This server has a public address. Blood's encryption is not audited, so Nekyia opens no HTTPS there | Use Nekyia on a server at home, or let the service do its own encryption |
 | `CLUSTER_UNREACHABLE` | The cluster cannot be read, so its routes cannot be updated. The saved ones are still served | Check that the cluster runs. If it was installed again, the owner runs `sudo nekyia connect` |
 | `TOO_MANY_CALLS` | One user has too many programs that ask Nekyia at the same time | Try again in a few seconds |
-| `CLUSTER_NOT_SUITABLE` | Nekyia cannot use this cluster: there is no k3s on this server, or its Gateway API is missing or too old | Do what `next` says |
+| `CLUSTER_NOT_SUITABLE` | Nekyia cannot use this cluster: there is no k3s on this server, its Gateway API is missing or too old, or the file given to `connect --config` cannot be used | Do what `next` says |
 | `TRAEFIK_STILL_ON` | k3s did not turn Traefik off, so ports 80 and 443 are still in use | Look at the state of k3s with the command in `next`, and then run `sudo nekyia connect` again |
 | `TRAEFIK_STILL_OFF` | k3s did not turn Traefik on again | Look at the state of k3s with the command in `next` |
 | `INSTALL_FAILED` | Nekyia could not be installed, and what was begun was removed again | Look at `cause`, and at the log with the command in `next` |

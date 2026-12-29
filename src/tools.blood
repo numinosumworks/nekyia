@@ -107,7 +107,7 @@ fn usage_of(name: str) -> Option<str> {
         "undo" => .Some("nekyia undo [NUMBER] [--confirm VALUE]"),
         "allow" | "disallow" => .Some("sudo nekyia $name NAME [--confirm VALUE]"),
         "https" => .Some("sudo nekyia https on|off [--confirm VALUE]"),
-        "connect" => .Some("sudo nekyia connect [--confirm VALUE]"),
+        "connect" => .Some("sudo nekyia connect [--config FILE] [--confirm VALUE]"),
         "resume" => .Some("sudo nekyia resume"),
         "limit" => .Some("sudo nekyia limit NUMBER"),
         _ => .None,
