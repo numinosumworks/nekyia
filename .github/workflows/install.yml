@@ -68,7 +68,10 @@ jobs:
           done
           [ -z "$failed" ] || { echo "failed on:$failed"; exit 1; }
       - name: The same on this machine
-        run: sudo python3 tools/install-test.py "$RUNNER_TEMP/releases"
+        run: |
+          sudo cp -r "$RUNNER_TEMP/releases" /releases
+          sudo chmod -R a+rX /releases
+          sudo python3 tools/install-test.py /releases --busy
       - name: Install k3s as a service
         env:
           K3S: https://github.com/k3s-io/k3s/releases/download/v1.37.4%2Bk3s1
@@ -84,4 +87,4 @@ jobs:
       - name: Wait until Traefik takes the traffic
         run: timeout 240 sh -c 'until curl -s http://127.0.0.1 | grep -q "404 page not found"; do sleep 2; done'
       - name: The same beside k3s, where Traefik comes back at the end
-        run: sudo python3 tools/install-test.py "$RUNNER_TEMP/releases" --k3s
+        run: sudo python3 tools/install-test.py /releases --busy --k3s

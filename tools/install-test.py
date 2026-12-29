@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Installs, upgrades, breaks, restores and removes Nekyia on a machine with systemd.
 
-Use: sudo python3 tools/install-test.py RELEASES [--k3s]
+Use: sudo python3 tools/install-test.py RELEASES [--busy] [--k3s]
 
 RELEASES is the folder that tools/make-test-releases.sh filled. Only for a throwaway machine. With
---k3s, k3s must run as a service with its Traefik.
+--k3s, k3s must run as a service with its Traefik. With --busy, other programs may change their own
+files meanwhile, so only /etc, /usr/local and everything named after Nekyia is compared.
 """
 import http.server
 import json
@@ -21,6 +22,7 @@ import urllib.request
 
 RELEASES = os.path.abspath(sys.argv[1])
 K3S = "--k3s" in sys.argv
+BUSY = "--busy" in sys.argv
 UNIT, PROGRAM = "/etc/systemd/system/nekyia.service", "/usr/local/bin/nekyia"
 failed = []
 
@@ -90,15 +92,26 @@ def machine():
     found = {}
     for top in ("/etc", "/usr/local", "/var/lib", "/run", "/var/log/nekyia", "/opt", "/srv"):
         for folder, folders, files in os.walk(top):
-            if any(folder.startswith(skip) for skip in ("/var/lib/rancher", "/var/lib/kubelet", "/var/lib/systemd", "/run/", "/var/lib/cni", "/var/lib/private")):
+            if any(folder.startswith(skip) for skip in ("/var/lib/rancher", "/var/lib/kubelet", "/var/lib/systemd", "/run/", "/var/lib/cni", "/var/lib/private", "/var/lib/docker", "/var/lib/containerd")):
                 folders.clear()
                 continue
             for name in folders + files:
                 path = os.path.join(folder, name)
+                # systemd-update-utmp and systemd-update-utmp-runlevel write there, also without Nekyia.
+                if path == "/run/utmp":
+                    continue
                 try:
                     state = os.lstat(path)
-                    # The lists of users have copies that end in a dash, with the state before.
-                    found[path] = (state.st_mode, state.st_uid, open(path, "rb").read() if os.path.isfile(path) and not path.endswith("-") and state.st_size < 1000000 else "")
+                    if not os.path.isfile(path):
+                        inside = ""
+                    elif top in ("/opt", "/usr/local"):
+                        # There can be thousands of large files, and a changed one has a new time.
+                        inside = (state.st_size, state.st_mtime_ns)
+                    else:
+                        # The lists of users have copies that end in a dash, with the state before.
+                        inside = open(path, "rb").read() if not path.endswith("-") and state.st_size < 1000000 else ""
+                    if not BUSY or top in ("/etc", "/usr/local") or "nekyia" in path:
+                        found[path] = (state.st_mode, state.st_uid, inside)
                 except OSError:
                     pass
     return found
