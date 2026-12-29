@@ -66,6 +66,87 @@ Written by the author of the code on 2026-12-29, after the review. No second age
 - **Repaired:** 1 to 11, 16, 18, 19, and of the private ones the status and the backups. After a failed `restore`, Nekyia now checks that it is well again (a part of 12). All tests of the review pass, also the private ones, and `src/install_tests.blood` has new ones.
 - **Not changed:** the rest of 12, and 13, 14, 15, 17, and the private points about the size of lists, the folder of a backup and the addresses of services. They lose no routes and open no names. The owner can decide about them.
 
+## Second look at the repairs
+
+2026-12-29 · by the reviewer, who did not write the repairs
+
+This looks at commit fa6a8a6. The 21 tests of the review are the same as in 42028ce: none was changed or removed. They pass, and so do the 6 new tests of the author and the 10 private ones. `src/review_repairs_tests.blood` has 15 new tests, of which 4 pass and 11 fail. The failing ones stay until the faults are repaired, so `tools/check.sh` fails until then.
+
+The tests use files in memory and a fake for the system programs, as before. "Seen" means that a test showed it, "read" that nothing was run. Run them with `blood test src/review_repairs_tests.blood -k "repairs: "`.
+
+### Verdict for each finding
+
+| Finding | Verdict | How it was checked |
+|---|---|---|
+| 1 | Repaired. One small gap is left, see 27 | Seen |
+| 2 | Partly. The copy is safe now, but see 21 and 22 | Seen |
+| 3 | Partly, and the repair brings a new fault, see 20a. A `pause` stays. A `disallow` that comes during the check is still undone, so the name opens again without a word | `pause` seen, `disallow` read |
+| 4 | Partly. A failure is repaired. When `uninstall` is cut off after it removed the file and before k3s starts, the next one still says nothing about Traefik (`src/install.blood:375`) | Failure seen, cut-off seen in a trial that is not kept |
+| 5 | Partly, details are private | Seen |
+| 6 | Partly, and the repair brings a new fault, details are private | Seen |
+| 7 | Repaired | Seen |
+| 8 | Repaired. The preview names what is allowed, and a changed backup is refused. It does not say where the routes in the backup lead | Seen, the last point read |
+| 9 | Partly, see 29 | Seen |
+| 10, 11 | Repaired | Seen |
+| 12 | Partly, as the author says | Read |
+| 13, 14, 15, 17 | Not repaired, as the author says | Read |
+| 16, 18, 19 | Repaired | Read |
+| P1, P2 | Partly, the same as 5 and 6 | Seen |
+| P3 to P6 | Repaired | Seen |
+| P7, P8, P9 | Not repaired, as the author says | Read |
+
+### Serious
+
+**20a. to 20d.** These have a way to use them, so their details are only in the private file:
+
+- 20a: How `put_state_back` keeps the emergency stop needs another way (`src/install.blood:180`, new, its commands were run in a container).
+- 20b: How the limit of the table is shared needs a second look (`src/table.blood:149`, new, seen).
+- 20c: Something beside the table still has no limit (`src/table.blood:141`, seen).
+- 20d: Who owns a name when a file uses a pattern needs a decision of the owner (`src/decide.blood:22`, seen).
+
+**21. On a full disk, a failed upgrade still leaves the home without a gateway** (seen). When the new version is not healthy, the service is stopped and the program before is copied back (`src/install.blood:205`). If that copy fails, nothing after it runs, and the service stays stopped. The answer does not say so. `UNCHECKED` is already on the same disk, so a move would need no space.
+Test: "when the program before cannot be put back, the service is started all the same".
+
+**22. After a change that was cut off, nobody hears that the names are gone** (seen). When the power fails between `rm` and `mv` in `restore` or `put_state_back` (`src/install.blood:182` and the same steps in `restore_state`), Nekyia starts with an empty folder. The good copy is in `/var/lib/nekyia-before`. `status` and `doctor` do not know about `UNFINISHED` (read). The next change moves the copy to another name without a word, and no command puts it back.
+Test: "after a change that was cut off, the next one says where the names from before are".
+
+### Small
+
+- **23.** `expose` can end what the cluster serves without saying so. The cluster serves `*.home.example`, and somebody exposes `photos.home.example` with the path `/api`. All other paths of `photos.home.example` then answer 404, and the preview does not mention it (`src/expose.blood:195-199`, new, seen). Test: "the preview of expose says what the cluster no longer serves".
+- **24.** A cluster route of which a file has one name, or of which some names are over the limit, gets the status "Nekyia serves this route" (`src/table.blood:145-151` and `src/state.blood`, new, seen). Test: "the cluster hears when only a part of a route is served".
+- **25.** For a route over the limit, `status` gives the reason, but `explain` says "No route matches this name and path" and advises `expose` (`src/look.blood`, new, seen). Test: "explain says why a route over the limit is not served".
+- **26.** The previews of changes leave out an HTTPS name of a file when the cluster passes a pattern around it on unopened, although visitors do get it (`hides_https` in `src/expose.blood:123` does not know the new rule, new, seen with a table made by hand). Test: "what the previews call served is what visitors get".
+- **27.** When an upgrade succeeded and only its last `mv` is missing, the healthy version counts as unchecked. If the next upgrade fails, Nekyia goes back one version too far (`src/install.blood:212-214`, new, seen). Test: "a finished upgrade that was cut off at the last step counts as checked".
+- **28.** A `restore` that fails turns the emergency stop on when the backup was made during one, although nobody asked for it now (`src/install.blood:180`, new, seen). Test: "a restore that fails does not turn the emergency stop on".
+- **29.** `connect` still accepts `https://:6443`, `https://]`, `https://..`, two ports, and the port 99999 (`src/follow.blood:30`, seen). Test: "connect refuses an address without a name of a server".
+- **30.** Nekyia serves a route file that is a link, and `backup` saves the link without a warning, but `restore` now refuses the whole backup because of it. The owner finds out when they need the backup (`src/install.blood:480`, new, seen). Test: "a backup that cannot be restored is not called done".
+- **31.** `uninstall` leaves the access to the cluster in `/var/lib/nekyia-before` after a cut-off change, and in every `/var/lib/nekyia-before-*` (`src/install.blood:293`, new, seen). Only root can read them, and the account is removed when the cluster answers. These copies are also never cleaned up while Nekyia stays installed (read). Test: "uninstall leaves no access to the cluster in older copies".
+- **32.** A setup that worked before is refused now: a file serves a name on port 80, and the cluster passes the same name on unopened on port 443. The cluster route gets `NameUsedByFile` (seen in a trial). The author chose this for every port, and it is safer, but the owner should know.
+- **33.** `undo` brings back a route in a file for a name that the cluster uses by now with another path. `expose` refuses that. The preview does show what ends (`src/expose.blood:335`, read).
+
+### Checked and found good
+
+By a test that passes:
+
+- `expose` refuses a name that the cluster serves, also for another path, and writes nothing. Another name is still free.
+- After three failures in a row, the names from before the first one are still there.
+- No form of `--confirm` reaches the owner.
+- A backup from before any name was allowed can be restored.
+
+By reading only:
+
+- `restore` checks the backup again in a folder of root and uses that copy, so a change during the copy does not matter. Links, pipes and devices are refused there.
+- The folders `*.part` are in folders of root, and are removed before they are used.
+- The new version stays marked as unchecked from before the swap until it is healthy.
+
+### Not checked
+
+- Nothing was run with systemd, k3s, a real full disk or a real power failure. One small container was used for the commands of 20a.
+- Whether 512 MB is enough for a home with many open connections, and what the second pass over the table costs for each request.
+- `install.sh` and `tools/make-release.sh` were not run.
+
+## The first review
+
 The text below is from the reviewer and describes the code before the repairs.
 
 ## Findings
