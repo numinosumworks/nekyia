@@ -121,11 +121,11 @@ priv fn add_world(mut table: Table, boundary: Vec<Allowed>, world: World, mut ro
         for rule in route.rules {
             let choices: Vec<Choice> = []
             for b in rule.backends {
+                // Such a route is refused, so looking for more addresses would only cost time.
+                if world.source == .Cluster && room.addresses > MAX_SPACE_ENTRIES { break }
                 let choice = resolve(world, route, b)
                 if choice.fault.len() > 0 && resolved == "ResolvedRefs" { resolved = choice.fault.clone() }
                 room.addresses += choice.targets.len()
-                // Such a route is refused, so its addresses are of no use.
-                if world.source == .Cluster && room.addresses > MAX_SPACE_ENTRIES { choice.targets = [] }
                 choices.push(move choice)
             }
             rules.push(table.served.len())
@@ -303,12 +303,16 @@ priv fn resolve(world: World, route: Route, b: Backend) -> Choice {
                     if sp.name != p.name { continue }
                     for address in slice.addresses {
                         let target = Target { host: address.clone(), port: sp.port }
-                        if (world.source == .Files || !is_local(address)) && !choice.targets.contains(target) { choice.targets.push(move target) }
+                        if world.source == .Files || !is_local(address) { choice.targets.push(move target) }
                     }
                 }
             }
         }
     }
+    // Sorted, so that finding the same address twice takes little time also with thousands of them.
+    choice.targets.sort_by { a, b => if a.host == b.host { a.port.cmp(b.port) } else { a.host.cmp(b.host) } }
+    let all = std.mem.take(mut choice.targets)
+    for t in all { if choice.targets.is_empty() || choice.targets[choice.targets.len() - 1] != t { choice.targets.push(t.clone()) } }
     choice
 }
 

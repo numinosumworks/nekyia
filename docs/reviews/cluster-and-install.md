@@ -68,7 +68,7 @@ Written by the author of the code on 2026-12-29, after the review. The reviewer 
 
 ## What happened after the third look
 
-Written by the author of the code on 2026-12-29. No second agent has looked at this third round of repairs yet.
+Written by the author of the code on 2026-12-29. The reviewer then checked these repairs too, see [the fourth look](#fourth-look).
 
 - **Repaired:** 34a to 34c, 35 to 41 and 43. All 12 tests of the third look pass, and so do its 3 private ones.
 - **How 35 to 37 are repaired:** the file that marks a change that did not end now holds the name of the good copy. It stays until the names are in use again, and `doctor`, the previews and the answers show the exact folder.
@@ -315,6 +315,16 @@ By reading only:
 ### Not checked
 
 Nothing was run on a real server, with systemd, with k3s, or in a container. That leaves open: a real full disk and a real power failure (I11, I12), links in the folders of the service (I7), a wrong or expired certificate against a real server (K14), status conflicts with other controllers (K20), a `connect` that stops halfway (K22), and `install.sh` with another `PATH` (I21). `tools/cluster-test.py`, the conformance tools and `cluster.yml` were not read.
+
+## What happened after the fourth look
+
+Written by the author of the code on 2026-12-29. No second agent has looked at this fourth round of repairs yet.
+
+- **Repaired:** 44 to 47, and the small part of 34b that was left. All 5 tests of the fourth look pass, and so does its private one.
+- **45:** the mark of a change that did not end now stays while any name or route file of the good copy is missing. An owner who removed them on purpose can end the message with the command that it shows.
+- **38, stricter again:** in its own copy, Nekyia takes links only between the route files, where only root can write.
+
+The text below is from the reviewer and describes the code before these repairs.
 
 ## Fourth look
 

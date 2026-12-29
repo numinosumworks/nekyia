@@ -202,3 +202,26 @@ test "a file keeps the names of its listener too, also when it cannot be served"
     let t = build_table(boundary, [move files, cluster_world(lists_serving("a.home.example", "")?, [])?])
     assert goes_to(t, "a.home.example") == "-"
 }
+
+test "in its own copy, Nekyia takes links only between the route files" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, Machine([]) } {
+        cut_off_without_names()?
+        std.sys.Fs.symlink("/etc/hostname", "$STATE_BEFORE/data/other.json")?
+        assert said_by() { => try restore_state(STATE_BEFORE, "") }?.cause.contains("other.json is a link")
+    }
+}
+
+test "once every name and route file is back, the next change forgets the old copy" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, Machine([]) } {
+        at_home()?
+        std.sys.Fs.make_dir_all(ROUTES)?
+        std.sys.write_text("$ROUTES/photos.yaml", "x")?
+        save_state()?
+        std.sys.Fs.remove("$ROUTES/photos.yaml")?
+        let _ = twice() { c => try rollback_program(c) }?
+        assert std.sys.Fs.exists(UNFINISHED)? && std.sys.Fs.exists("${good_copy()}/routes/photos.yaml")?
+        std.sys.write_text("$ROUTES/photos.yaml", "new")?
+        let _ = twice() { c => try rollback_program(c) }?
+        assert !std.sys.Fs.exists(UNFINISHED)?
+    }
+}

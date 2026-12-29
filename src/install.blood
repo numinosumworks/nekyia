@@ -174,11 +174,14 @@ fn save_state_and(is_kept: bool) -> str needs { std.sys.Process, std.sys.Fs, std
     if exists(ROUTES) { let _ = run_system("cp", ["-a", ROUTES, "$part/routes"])? }
     std.sys.write_text("$part/$BACKUP_FILE", std.json.encode(BackupInfo { v: 1, version: VERSION, time: time.clone() })) catch { std.sys.IoError { .. } => fail Unfit { why: "$part cannot be written" } }
     let is_cut_off = exists(UNFINISHED)
+    let good = good_copy()
+    // What an earlier change took away is still missing, so its copy still counts.
+    let is_lost = is_cut_off && lacks("$part/data", "$part/routes", good)
     let aside: str = if (is_cut_off || is_kept) && exists(STATE_BEFORE) { "$STATE_BEFORE-${time.replace(":", "-")}" } else { "" }
     // `mv` would put it into a folder that has this name already.
     while aside != "" && exists(aside) { aside.push("-again") }
     if aside != "" {
-        if is_cut_off && (good_copy() == STATE_BEFORE || exists("$STATE_BEFORE/data/gateway.yaml")) { name_copy(aside)? }
+        if is_cut_off && good == STATE_BEFORE { name_copy(aside)? }
         let _ = run_system("mv", ["-f", STATE_BEFORE, aside.clone()])?
     }
     let _ = run_system("rm", ["-r", "-f", STATE_BEFORE])?
@@ -186,9 +189,25 @@ fn save_state_and(is_kept: bool) -> str needs { std.sys.Process, std.sys.Fs, std
         if aside != "" { let _ = run_system("mv", ["-f", aside, STATE_BEFORE]) ?? "" }
         fail Unfit { why }
     } }
-    // When the last change took the names away, the new copy has none, and the older one still counts.
-    if !is_cut_off || exists("$DATA/gateway.yaml") { name_copy(STATE_BEFORE)? }
+    if !is_lost { name_copy(STATE_BEFORE)? }
     aside
+}
+
+/// Whether a name or a route file of the good copy is missing in `data` and `routes`. These must be
+/// copies too: root reads them, and the service could change its own folder meanwhile.
+fn lacks(data: str, routes: str, good: str) -> bool needs { std.sys.Fs } {
+    let there = names_in(routes)
+    if names_in("$good/routes").any({ f => !there.contains(f) }) { return true }
+    let names = names_allowed(data)
+    names_allowed("$good/data").any({ a => !names.contains(a) })
+}
+
+/// The allowed names in a copy of the data. A file that is damaged or a link allows nothing.
+fn names_allowed(data: str) -> Vec<Allowed> needs { std.sys.Fs } {
+    try {
+        if std.sys.Fs.lstat("$data/gateway.yaml")?.kind != .File { return [] }
+        boundary_of(read_boundary(Folders { data: data.clone(), routes: "", certificates: "" })?)
+    } catch { std.sys.IoError { .. } | Damaged { .. } => [] }
 }
 
 /// Writes down that a change runs, and where the good copy is.
@@ -203,19 +222,15 @@ fn good_copy() -> str needs { std.sys.Fs } {
     if place.starts_with(STATE_BEFORE) && exists(place) { place } else { STATE_BEFORE.clone() }
 }
 
-/// The change has ended. When an earlier one took the names away and they are still gone, that stays
-/// written down.
-fn end_change() needs { std.sys.Fs } {
-    let copy = good_copy()
-    if copy != STATE_BEFORE && exists("$copy/data/gateway.yaml") && !exists("$DATA/gateway.yaml") { return }
-    std.sys.Fs.remove(UNFINISHED) ?? ()
-}
+/// The change has ended. When `save_state` found that names or routes of an earlier one are missing,
+/// the older copy still counts, and that stays written down.
+fn end_change() needs { std.sys.Fs } { if good_copy() == STATE_BEFORE { std.sys.Fs.remove(UNFINISHED) ?? () } }
 
 /// Where the names are when the last change was cut off.
 fn cut_off_lines() -> Vec<str> needs { std.sys.Fs } {
     if !exists(UNFINISHED) { return [] }
     let copy = good_copy()
-    ["An upgrade, rollback or restore was cut off. The names and routes from before it are in $copy. If some are missing now, first run sudo nekyia restore $copy"]
+    ["An upgrade, rollback or restore was cut off. The names and routes from before it are in $copy. If some are missing now, first run sudo nekyia restore $copy. If nothing is missing, sudo rm $UNFINISHED ends this message"]
 }
 
 /// Puts the folder `part` in the place of `to`. Both are in folders that only root can change.
@@ -562,15 +577,15 @@ fn backup_state(folder: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys
     done_answer(effects, ["Certificates, their keys and the access to the cluster are not in it, because they are secret. Copy /etc/nekyia/certificates yourself, and run sudo nekyia connect after a restore on another server"])
 }
 
-/// The checksum of every file in a backup, with its path. A link could lead anywhere, so it is refused
-/// without `takes_links`.
+/// The checksum of every file in a backup, with its path. A link could lead anywhere, so it is refused.
+/// With `takes_links`, links are fine in the routes, because only root can write there.
 fn sum_of_backup(place: str, takes_links: bool) -> str needs { std.sys.Fs } fails { Unfit } {
     let lines: Vec<str> = []
     try {
         for part in ["data", "routes"] {
             if part == "routes" && !std.sys.Fs.exists("$place/routes")? { continue }
             if std.sys.Fs.stat("$place/$part")?.kind != .Dir { fail Unfit { why: "$place/$part is not a folder" } }
-            add_sums(place, part, takes_links, mut lines)?
+            add_sums(place, part, takes_links && part == "routes", mut lines)?
         }
     } catch {
         std.sys.IoError { .. } => fail Unfit { why: "$place cannot be read" },
@@ -603,7 +618,7 @@ fn restore_state(place: str, confirm: str) -> str needs { std.sys.Process, std.s
     not_while_paused()?
     let info = try { std.json.decode<BackupInfo>(std.sys.Fs.read_text("$place/$BACKUP_FILE")?)? } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => fail stopped("BACKUP_FAILED", "$place is not a backup of Nekyia", "sudo nekyia backup FOLDER") }
     // Nekyia made its own copies on this server, so their version does not matter: after a rollback, it
-    // is the newer one. They can also hold the access to the cluster, and links as they were.
+    // is the newer one. They can also hold the access to the cluster, and links between the route files.
     let is_own_copy = std.path.normalize(place) == STATE_BEFORE || std.path.normalize(place).starts_with("$STATE_BEFORE-")
     if version_parts(info.version).is_none() { fail stopped("BACKUP_FAILED", "The backup does not say which version made it", "sudo nekyia backup FOLDER") }
     if info.v != 1 || !is_own_copy && is_older(VERSION, info.version) { fail stopped("BACKUP_FAILED", "The backup was made by the newer version ${quoted(info.version)}", "upgrade Nekyia first") }
@@ -629,7 +644,11 @@ fn restore_state(place: str, confirm: str) -> str needs { std.sys.Process, std.s
         let is_changed = false
         try {
             // The cluster of this server is still the same.
-            if exists("$STATE_BEFORE/data/$CLUSTER_FILE") { let _ = run_system("cp", ["-a", "$STATE_BEFORE/data/$CLUSTER_FILE", "$RESTORE_FROM/data"])? }
+            // `cp` would write through a link that is there already.
+            if exists("$STATE_BEFORE/data/$CLUSTER_FILE") {
+                let _ = run_system("rm", ["-r", "-f", "$RESTORE_FROM/data/$CLUSTER_FILE"])?
+                let _ = run_system("cp", ["-a", "$STATE_BEFORE/data/$CLUSTER_FILE", "$RESTORE_FROM/data"])?
+            }
             // The number of the user can be another one than on the server of the backup.
             let _ = run_system("chown", ["-R", "-h", "nekyia:nekyia", "$RESTORE_FROM/data"])?
             let _ = run_system("chown", ["-R", "-h", "root:root", "$RESTORE_FROM/routes"])?
@@ -652,7 +671,8 @@ fn restore_state(place: str, confirm: str) -> str needs { std.sys.Process, std.s
             wait_healthy(VERSION, .None) catch { Unfit { why: also, .. } => fail Unfit { why: "$why. What was there before is back, but Nekyia is not well: $also${still_lost()}" } }
             fail Unfit { why: "$why. What was there before is back${if is_own_copy { ". The copy that you chose is in $chosen now" } else { still_lost() }}" }
         } }
-        end_change()
+        // The owner chose this state, so nothing is missing.
+        std.sys.Fs.remove(UNFINISHED) ?? ()
     } }?
     done_answer(effects, cut_off_lines())
 }

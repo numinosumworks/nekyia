@@ -92,6 +92,14 @@ fn served_ids(t: Table) -> Vec<Id> {
     found
 }
 
+/// Why a route that is served misses some of its names, or nothing.
+fn missing_part(v: Verdict) -> str {
+    let why: Vec<str> = []
+    if !v.outside.is_empty() { why.push(outside_text(v)) }
+    if v.left_out_why != "" { why.push(reason_text(v.left_out_why)) }
+    if why.is_empty() { "" } else { "A part of it is not served. ${std.text.join(why, ". ")}" }
+}
+
 /// The verdicts of routes that nobody can reach.
 fn not_served(t: Table) -> Vec<Verdict> { t.verdicts.filter { v => v.accepted != "Accepted" } }
 
@@ -103,7 +111,7 @@ fn fault_report(code: str, about: str, cause: str, move next: Step) -> FaultRepo
 fn known_faults(place: Place, k: Known) -> Vec<FaultReport> needs { Hub, Certificates, Log, std.sys.Fs, std.sys.Clock } {
     let found: Vec<FaultReport> = []
     if k.boundary_fault != "" { found.push(fault_report("BOUNDARY_DAMAGED", "${place.folders.data}/gateway.yaml", k.boundary_fault, Step { action: "repair this file, or remove it and use sudo nekyia allow NAME", needs: "owner" })) }
-    if std.sys.Fs.exists(UNFINISHED) ?? false { found.push(fault_report("CHANGE_CUT_OFF", good_copy(), "An upgrade, rollback or restore has not ended. The names and routes from before it are safe there", Step { action: "if names or routes are missing now, sudo nekyia restore ${good_copy()}", needs: "owner" })) }
+    if std.sys.Fs.exists(UNFINISHED) ?? false { found.push(fault_report("CHANGE_CUT_OFF", good_copy(), "An upgrade, rollback or restore has not ended. The names and routes from before it are safe there", Step { action: "if names or routes are missing now, sudo nekyia restore ${good_copy()}. If nothing is missing, sudo rm $UNFINISHED", needs: "owner" })) }
     for f in k.faults {
         let made = is_made(place, f.path)
         let cause = "${if f.at == "" { "" } else { "${f.at}: " }}${f.why}. ${if f.kept { "The last working version is still served" } else { "Nothing of it is served" }}"
@@ -123,6 +131,7 @@ fn known_faults(place: Place, k: Known) -> Vec<FaultReport> needs { Hub, Certifi
         } else { found.push(fault_report("ROUTE_REFUSED", about, refusal_text(v), Step { action: "repair the route", needs: if v.source == .Cluster { "operate" } else { "owner" } })) }
     }
     for v in k.table.verdicts {
+        if v.accepted == "Accepted" && !v.outside.is_empty() { found.push(fault_report("OUTSIDE_BOUNDARY", "${v.route.space}/${v.route.name}", "A part of it is not served. ${outside_text(v)}", Step { action: "sudo nekyia allow ${shell_word(v.outside[0].split(":")[0])}", needs: "owner" })) }
         if v.accepted == "Accepted" && v.left_out_why != "" { found.push(fault_report("ROUTE_REFUSED", "${v.route.space}/${v.route.name}", "A part of it is not served. ${reason_text(v.left_out_why)}", Step { action: "take the names out of the route that it cannot have", needs: "operate" })) }
     }
     let silent = Hub.silent()
@@ -262,7 +271,7 @@ fn routes_answer(place: Place, call: ToolCall) -> str needs { Keeper } {
             let text = shorten("${entry_place(e)} goes to ${served_to(k.table.served[e.served])}", SHOWN_LENGTH)
             if !places.contains(text) { places.push(text) }
         }
-        let report = RouteReport { route: "${v.route.space}/${v.route.name}", from: if v.source == .Cluster { "cluster" } else if made.contains(v.route) { "nekyia" } else { "file" }, served: !places.is_empty(), places, more_places: 0, why_not: if v.accepted == "Accepted" { if v.left_out_why == "" { "" } else { "A part of it is not served. ${reason_text(v.left_out_why)}" } } else if v.accepted == "OutsideBoundary" { outside_text(v) } else { refusal_text(v) } }
+        let report = RouteReport { route: "${v.route.space}/${v.route.name}", from: if v.source == .Cluster { "cluster" } else if made.contains(v.route) { "nekyia" } else { "file" }, served: !places.is_empty(), places, more_places: 0, why_not: if v.accepted == "Accepted" { missing_part(v) } else if v.accepted == "OutsideBoundary" { outside_text(v) } else { refusal_text(v) } }
         if args.find != "" && !report.route.contains(args.find) && !report.places.any({ p => p.contains(args.find) }) && !report.why_not.contains(args.find) { continue }
         if report.places.len() > SHOWN_PLACES {
             report.more_places = report.places.len() - SHOWN_PLACES
@@ -357,6 +366,16 @@ fn explain_answer(call: ToolCall) -> str needs { Keeper, Hub } {
             answer.cause = reason_text(v.left_out_why)
             answer.route = "${v.route.space}/${v.route.name}"
         }
+        // A route in a file keeps its name also when it cannot be served.
+        for w in k.worlds { if allowed && w.source == .Files { for r in w.routes {
+            if !r.hosts.is_empty() && !r.hosts.any({ h => fits_host(h, host) }) { continue }
+            for v in not_served(k.table) {
+                if v.source != .Files || v.route != r.meta.id { continue }
+                answer.code = "ROUTE_REFUSED"
+                answer.cause = refusal_text(v)
+                answer.route = "${v.route.space}/${v.route.name}"
+            }
+        } } }
         answer.closest = closest_routes(k.table, host)
     } else {
         let silent = Hub.silent()
