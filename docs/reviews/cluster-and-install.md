@@ -61,10 +61,22 @@ This review has two parts. The tests below were written from the design, the dec
 
 ## What happened with the findings
 
-Written by the author of the code on 2026-12-29, after the review. No second agent has looked at these repairs yet.
+Written by the author of the code on 2026-12-29, after the review. The reviewer then checked these repairs, see [the second look](#second-look-at-the-repairs).
 
 - **Repaired:** 1 to 11, 16, 18, 19, and of the private ones the status and the backups. After a failed `restore`, Nekyia now checks that it is well again (a part of 12). All tests of the review pass, also the private ones, and `src/install_tests.blood` has new ones.
 - **Not changed:** the rest of 12, and 13, 14, 15, 17, and the private points about the size of lists, the folder of a backup and the addresses of services. They lose no routes and open no names. The owner can decide about them.
+
+## What happened after the second look
+
+Written by the author of the code on 2026-12-29. No second agent has looked at this second round of repairs yet.
+
+- **Repaired:** 4, 20a, 20b, 20c, 21 to 31. All 15 tests of the second look pass, and so do its private tests for 20b and 20c. The commands of 20a were repeated in a container and no longer do harm. `src/install_tests.blood` has new tests.
+- **3, changed only in words:** a `disallow` during the check of a new version is still undone when that version fails. The answer now says that it must be done again.
+- **22:** `doctor` and the next preview now say where the copy is, and `sudo nekyia restore /var/lib/nekyia-before` brings it back. Old copies are not removed by themselves while Nekyia stays installed.
+- **Open, for the owner:** 20d and 32, who owns a name that a file serves.
+- **Not changed:** 33, and what the first list names.
+
+The text below is from the reviewer and describes the code before these repairs.
 
 ## Second look at the repairs
 

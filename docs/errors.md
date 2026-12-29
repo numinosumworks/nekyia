@@ -28,6 +28,7 @@ Every answer that is not `ok` has a fixed code, a plain cause and what to do nex
 | `UPGRADE_FAILED` | The new version was not healthy, and the version before runs again | Use `report`, and stay on the version that works |
 | `NO_VERSION_BEFORE` | There is no earlier version to go back to | Nothing. An upgrade keeps the version before it |
 | `UNINSTALL_FAILED` | A part could not be removed | Repair what `cause` says, and run the command again |
+| `CHANGE_CUT_OFF` | An upgrade, rollback or restore has not ended, for example because the power failed. `doctor` can also show this for a moment while one runs | If names or routes are missing: `sudo nekyia restore /var/lib/nekyia-before` |
 | `BACKUP_FAILED` | The backup could not be made or put back | Look at `cause`. After a failed `restore`, everything is as before |
 | `APPROVAL_NEEDED` | Only the owner can do this | Give the owner the exact command in `next`. An agent never runs it itself |
 | `CHANGES_PAUSED` | The emergency stop is on | The owner runs `sudo nekyia resume` |

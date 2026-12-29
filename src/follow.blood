@@ -28,11 +28,12 @@ fn is_usable(a: ClusterAccess) -> bool {
 
 /// Whether `text` is only a name or address, with or without a port.
 fn is_plain_server(text: str) -> bool {
-    for i in 0..text.len() {
-        let c = text.byte(i)
-        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '-' || c == ':' || c == '[' || c == ']') { return false }
-    }
-    text.len() > 0
+    let is_ipv6 = text.starts_with("[") && text.contains("]")
+    let name = if is_ipv6 { until(text[1..], "]") } else { until(text, ":") }
+    let rest = text[name.len() + if is_ipv6 { 2 } else { 0 }..].clone()
+    let is_name = if is_ipv6 { name.contains(":") && (try std.sys.IpAddr.parse(name)).is_ok() } else { has_parts(std.text.lower(name), 63) }
+    let port = if rest.starts_with(":") { std.num.parse_u64(rest[1..]) ?? 0 } else { 0 }
+    is_name && (rest == "" || port > 0 && port < 65536)
 }
 
 fn plan_connect(data: str, access: ClusterAccess) -> Plan needs { std.sys.Fs } {

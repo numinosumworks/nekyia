@@ -112,7 +112,7 @@ fn served_places(t: Table) -> Vec<(str, str)> {
     let found: Vec<(str, str)> = []
     for e in t.entries {
         // What is passed on unopened never gets to HTTPS.
-        if e.protocol == .Https && t.entries.any({ o => hides_https(o, e) }) { continue }
+        if e.protocol == .Https && t.entries.any({ o => hides_https(t, o, t, e) }) { continue }
         let place = entry_place(e)
         if !found.any({ f => f.0 == place }) { found.push((place, served_to(t.served[e.served]))) }
     }
@@ -120,13 +120,15 @@ fn served_places(t: Table) -> Vec<(str, str)> {
 }
 
 /// Whether `tls` takes all connections for the name of `https`, because they are passed on unopened.
-fn hides_https(tls: Entry, https: Entry) -> bool {
+fn hides_https(tls_in: Table, tls: Entry, https_in: Table, https: Entry) -> bool {
+    // A name in a file goes before a pattern of the cluster, as in `find_entry`.
+    if tls_in.served[tls.served].source == .Cluster && https_in.served[https.served].source == .Files && host_rank(https.host) >= host_rank(tls.host) { return false }
     tls.protocol == .Tls && https.protocol == .Https && tls.port == https.port && tls.address == https.address && (tls.host == https.host || fits_host(tls.host, https.host))
 }
 
 /// The route in `before` whose HTTPS the route `id` in `after` would take away.
 fn loses_https(before: Table, after: Table, id: Id) -> Option<Id> {
-    for e in before.entries { if e.id != id && after.entries.any({ o => o.id == id && hides_https(o, e) }) && !before.entries.any({ o => hides_https(o, e) }) { return .Some(e.id.clone()) } }
+    for e in before.entries { if e.id != id && after.entries.any({ o => o.id == id && hides_https(after, o, before, e) }) && !before.entries.any({ o => hides_https(before, o, before, e) }) { return .Some(e.id.clone()) } }
     .None
 }
 
@@ -210,6 +212,14 @@ fn plan_expose(place: Place, asked: ExposeArgs) -> Plan needs { Keeper, Hub, std
         let host = if e.host.starts_with("*") { "nekyia-any-name${e.host[1..]}" } else { e.host.clone() }
         let before = find_entry(known.table, Ask { address: e.address.clone(), port: e.port, protocol: e.protocol, host, path: args.path.clone() })
         if before is .Some(b) { effects.lines.push("Until now, ${entry_place(e)} went to ${served_to(known.table.served[known.table.entries[b].served])}, because of the route ${known.table.entries[b].id.space}/${known.table.entries[b].id.name}") }
+    }
+    // The name belongs to the file from now on, on every port and path.
+    if !known.table.entries.any({ e => e.host == args.name }) {
+        let wider = known.table.entries.find_index({ e => known.table.served[e.served].source == .Cluster && fits_host(e.host, args.name) })
+        if wider is .Some(i) {
+            let e = known.table.entries[i].clone()
+            effects.lines.push("The cluster no longer gets any request for ${args.name}, also not for other paths and ports. Until now, it did because of the route ${e.id.space}/${e.id.name}")
+        }
     }
     let plan = Plan { effects, writes }
     let at: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse_ip(target.host, target.port)

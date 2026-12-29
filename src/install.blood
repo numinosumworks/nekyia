@@ -6,11 +6,14 @@ const SPARE: str = "/usr/local/lib/nekyia/previous"
 const UNIT: str = "/etc/systemd/system/nekyia.service"
 const DATA: str = "/var/lib/nekyia"
 const ROUTES: str = "/etc/nekyia/routes"
-/// What was there before the last upgrade or restore.
+/// What was there before the last upgrade or restore. `restore` takes it like a backup.
 const STATE_BEFORE: str = "/var/lib/nekyia-before"
-/// Is there from the start of such a change until its end. A copy with this file can be the only good one.
-const UNFINISHED: str = "/var/lib/nekyia-before/unfinished"
-/// The version before, while a new one is not checked yet. It stays when a change is cut off.
+/// Is there from the start of such a change until its end. While it is, the copy can be the only good
+/// one. The service can see this file, so that `doctor` can tell.
+const UNFINISHED: str = "/var/lib/nekyia-unfinished"
+/// Is there from the moment that Traefik may start again until it runs.
+const TRAEFIK_WAITS: str = "/var/lib/nekyia-traefik"
+/// The version before. While `UNFINISHED` is there too, nobody has checked the one in use.
 const UNCHECKED: str = "/usr/local/lib/nekyia/previous.old"
 /// Where a backup is checked before it is used. Only root can reach it.
 const RESTORE_FROM: str = "/var/lib/nekyia-restore"
@@ -158,36 +161,69 @@ fn wait_healthy(version: str, before: Option<StatusReport>) needs { std.sys.Unix
 /// Copies what Nekyia knows, for the case that a change goes wrong. The copy of a change that did not
 /// end is moved aside and never deleted.
 fn save_state() needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Unfit } {
-    if exists(UNFINISHED) { let _ = run_system("mv", ["-f", STATE_BEFORE, "$STATE_BEFORE-${std.time.format_rfc3339(std.sys.Clock.wall()).replace(":", "-")}"])? }
+    let time = std.time.format_rfc3339(std.sys.Clock.wall())
+    let part = "$STATE_BEFORE.part"
+    let _ = run_system("rm", ["-r", "-f", part.clone()])?
+    let _ = run_system("install", ["-d", "-m", "0700", part.clone()])?
+    let _ = run_system("cp", ["-a", DATA, "$part/data"])?
+    if exists(ROUTES) { let _ = run_system("cp", ["-a", ROUTES, "$part/routes"])? }
+    std.sys.write_text("$part/$BACKUP_FILE", std.json.encode(BackupInfo { v: 1, version: VERSION, time: time.clone() })) catch { std.sys.IoError { .. } => fail Unfit { why: "$part cannot be written" } }
+    if exists(UNFINISHED) && exists(STATE_BEFORE) { let _ = run_system("mv", ["-f", STATE_BEFORE, "$STATE_BEFORE-${time.replace(":", "-")}"])? }
     let _ = run_system("rm", ["-r", "-f", STATE_BEFORE])?
-    let _ = run_system("install", ["-d", "-m", "0700", STATE_BEFORE])?
-    let _ = run_system("cp", ["-a", DATA, "$STATE_BEFORE/data"])?
-    if exists(ROUTES) { let _ = run_system("cp", ["-a", ROUTES, "$STATE_BEFORE/routes"])? }
+    let _ = run_system("mv", ["-f", part, STATE_BEFORE])?
     std.sys.Fs.write_durable(UNFINISHED, [], .Stable) catch { std.sys.IoError { .. } => fail Unfit { why: "$UNFINISHED cannot be written" } }
 }
 
 /// The change has ended, and the state in use is good.
 fn end_change() needs { std.sys.Fs } { std.sys.Fs.remove(UNFINISHED) ?? () }
 
+const COPY_MOVES: str = "This change moves that copy to a folder whose name begins with /var/lib/nekyia-before-"
+
+/// For a preview: where the names are when the last change was cut off.
+fn cut_off_lines() -> Vec<str> needs { std.sys.Fs } {
+    if !exists(UNFINISHED) { return [] }
+    ["The last upgrade, rollback or restore was cut off. The names and routes from before it are in $STATE_BEFORE. If some are missing now, first run sudo nekyia restore $STATE_BEFORE", COPY_MOVES]
+}
+
+/// Puts the folder `part` in the place of `to`. Both are in folders that only root can change.
+fn swap_in(part: str, to: str) needs { std.sys.Process, std.sys.Fs } fails { Unfit } {
+    let old = "$to.old"
+    let _ = run_system("rm", ["-r", "-f", old.clone()])?
+    if exists(to) { let _ = run_system("mv", ["-f", to.clone(), old.clone()])? }
+    let _ = run_system("mv", ["-f", part.clone(), to.clone()]) catch { Unfit { why, .. } => {
+        let _ = run_system("mv", ["-f", old, to.clone()]) ?? ""
+        fail Unfit { why }
+    } }
+    let _ = run_system("rm", ["-r", "-f", old]) ?? ""
+}
+
 /// Puts the copy from before back. The service must not run. What is there now goes only when the
 /// whole copy is beside it. An emergency stop that began meanwhile stays on.
-fn put_state_back() needs { std.sys.Process, std.sys.Fs } fails { Unfit } {
-    for (from, to) in [("$STATE_BEFORE/data", DATA), ("$STATE_BEFORE/routes", ROUTES)] {
-        if !exists(from) { continue }
-        let part = "$to.part"
-        let _ = run_system("rm", ["-r", "-f", part.clone()])?
-        let _ = run_system("cp", ["-a", from.clone(), part.clone()])?
-        if to == DATA && exists("$DATA/paused.json") { let _ = run_system("cp", ["-a", "$DATA/paused.json", part.clone()])? }
-        let _ = run_system("rm", ["-r", "-f", to.clone()])?
-        let _ = run_system("mv", ["-f", part, to.clone()])?
+fn put_state_back() needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Unfit } {
+    if exists("$DATA/paused.json") {
+        // The service could change what is in its folder, so root takes nothing from there, and writes
+        // only into the copy, which nobody else can reach.
+        let pause = "$STATE_BEFORE/data/paused.json"
+        let _ = run_system("rm", ["-r", "-f", pause.clone()])?
+        std.sys.Fs.write_durable(pause, std.bytes.of_str(std.json.encode(Pause { time: std.time.format_rfc3339(std.sys.Clock.wall()), user: "kept after a change that failed" })), .Stable) catch { std.sys.IoError { .. } => fail Unfit { why: "$pause cannot be written" } }
+        let _ = run_system("chown", ["-h", "nekyia:nekyia", pause])?
     }
+    let pairs: Vec<(str, str)> = [("$STATE_BEFORE/data", DATA), ("$STATE_BEFORE/routes", ROUTES)]
+    let both = pairs.filter { b => exists(b.0) }
+    for (from, to) in both {
+        let _ = run_system("rm", ["-r", "-f", "$to.part"])?
+        let _ = run_system("cp", ["-a", from.clone(), "$to.part"])?
+    }
+    for (_, to) in both { swap_in("$to.part", to)? }
 }
 
 /// Uses the program at `candidate` instead of the one now. When it is not healthy, everything is as before.
 fn change_program(candidate: str, version: str, before: Option<StatusReport>) needs { std.sys.Process, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Unfit } {
     let unit = run_system(candidate, ["unit"])?
     // When the last change was cut off, the program there now was never checked, and this one was.
-    let is_cut_off = exists(UNCHECKED)
+    let is_cut_off = exists(UNCHECKED) && exists(UNFINISHED)
+    // The last change ended well, and only its last step is missing.
+    if exists(UNCHECKED) && !is_cut_off { let _ = run_system("mv", ["-f", UNCHECKED, SPARE])? }
     let unit_now = std.sys.Fs.read_text(UNIT) ?? SERVICE
     let unit_before = if is_cut_off { run_system(UNCHECKED, ["unit"]) ?? unit_now } else { unit_now }
     save_state()?
@@ -202,24 +238,26 @@ fn change_program(candidate: str, version: str, before: Option<StatusReport>) ne
         wait_healthy(version, before)?
     } catch { Unfit { why, .. } => {
         let _ = run_system("systemctl", ["stop", "nekyia"]) ?? ""
-        put_program(UNCHECKED, PROGRAM)?
-        write_unit(unit_before)?
-        std.sys.Fs.remove(UNCHECKED) ?? ()
-        go_back(why)?
+        let lost: Vec<str> = []
+        if (try write_unit(unit_before)) is .Err(e) { lost.push(e.why.clone()) }
+        // A move needs no space on a full disk.
+        if (try run_system("mv", ["-f", UNCHECKED, PROGRAM])) is .Err(_) { lost.push("The version before could not be put back. Try it with sudo nekyia rollback") }
+        go_back(why, lost)?
         wait_healthy(version_of(PROGRAM)?, before) catch { Unfit { why: also, .. } => fail Unfit { why: "$why. The version before was put back, but is not well either: $also" } }
-        fail Unfit { why: "$why. The version before runs again, with everything it knew before the change" }
+        fail Unfit { why: "$why. The version before runs again, with everything it knew before the change. What you changed since then, such as sudo nekyia disallow, must be done again" }
     } }
     end_change()
     // After going back from a version that was cut off, this is the same program.
     if (version_of(UNCHECKED) ?? "") == version { std.sys.Fs.remove(UNCHECKED) ?? () } else { let _ = run_system("mv", ["-f", UNCHECKED, SPARE])? }
 }
 
-/// Puts the state back and starts the service, also when the state cannot be put back.
-fn go_back(why: str) needs { std.sys.Process, std.sys.Fs } fails { Unfit } {
-    let back = try put_state_back()
-    if back.is_ok() { end_change() }
-    restart_service()?
-    if back is .Err(e) { fail Unfit { why: "$why. The names and routes from before could not be put back: ${e.why}. They are safe in $STATE_BEFORE" } }
+/// Puts the state back and starts the service, whatever else went wrong. `lost` says what did.
+fn go_back(why: str, lost: Vec<str>) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Unfit } {
+    let all = lost.clone()
+    if (try put_state_back()) is .Err(e) { all.push("The names and routes from before could not be put back: ${e.why}. They are safe in $STATE_BEFORE, and sudo nekyia restore $STATE_BEFORE brings them back") }
+    if all.is_empty() { end_change() }
+    if (try restart_service()) is .Err(e) { all.push("The service does not start: ${e.why}") }
+    if !all.is_empty() { fail Unfit { why: "$why. ${std.text.join(all, ". ")}" } }
 }
 
 /// Who started `sudo`, for the log. The rights never depend on this.
@@ -298,7 +336,7 @@ fn remove_service() needs { std.sys.Process, std.sys.Fs } fails { Unfit } {
         let _ = run_system("systemctl", ["reset-failed", "nekyia"]) ?? ""
     }
     let _ = run_system("rm", ["-f", PROGRAM])?
-    let _ = run_system("rm", ["-r", "-f", "/usr/local/lib/nekyia", RESTORE_FROM])?
+    let _ = run_system("rm", ["-r", "-f", "/usr/local/lib/nekyia", RESTORE_FROM, "$DATA.part", "$DATA.old", "$ROUTES.part", "$ROUTES.old"])?
     if !exists(UNFINISHED) { let _ = run_system("rm", ["-r", "-f", STATE_BEFORE])? }
 }
 
@@ -326,9 +364,10 @@ fn upgrade_program(file: str, confirm: str) -> str needs { std.sys.Process, std.
     }
     let own = version_of(PROGRAM) catch { Unfit { .. } => "0.0.0" }
     if release.processor != processor() { fail stopped("RELEASE_INVALID", "This release is for the processor ${release.processor}", invalid) }
-    if release.version == own && !exists(UNCHECKED) { return std.json.encode(ChangeAnswer { v: 1, ok: true }) }
+    if release.version == own && !(exists(UNCHECKED) && exists(UNFINISHED)) { return std.json.encode(ChangeAnswer { v: 1, ok: true }) }
     if is_older(release.version, own) { fail stopped("RELEASE_INVALID", "Version ${release.version} is older than $own, which runs now", "sudo nekyia rollback") }
     let effects = Effects { action: UPGRADE, target: release.version.clone(), lines: ["Changes Nekyia from version $own to ${release.version}", "Open connections get ${GRACE_MS / 1000} seconds to finish. Long streams are cut and must connect again", "If the new version is not healthy, version $own comes back by itself"] }
+    for l in cut_off_lines() { effects.lines.push(l.clone()) }
     if unless_confirmed(effects, [], "upgrade --file ${shell_word(file)}", confirm) is .Some(preview) { return preview }
     let before = current_status()
     with_log(effects, "UPGRADE_FAILED", LOOK_AT_LOG) { =>
@@ -354,6 +393,7 @@ fn rollback_program(confirm: str) -> str needs { std.sys.Process, std.sys.Fs, st
     let target = version_of(spare) catch { Unfit { why, .. } => fail stopped("NO_VERSION_BEFORE", why, "sudo nekyia status") }
     let own = version_of(PROGRAM) catch { Unfit { .. } => "that does not start" }
     let effects = Effects { action: ROLLBACK, target: target.clone(), lines: ["Changes Nekyia from version $own back to $target", "Names and routes stay as they are now", "Open connections get ${GRACE_MS / 1000} seconds to finish. Long streams are cut and must connect again"] }
+    for l in cut_off_lines() { effects.lines.push(l.clone()) }
     if unless_confirmed(effects, [], ROLLBACK, confirm) is .Some(preview) { return preview }
     let before = current_status()
     with_log(effects, "UPGRADE_FAILED", LOOK_AT_LOG) { => try {
@@ -371,13 +411,11 @@ fn forget_cluster() needs { std.sys.Process } fails { Refused } {
 }
 
 fn turn_traefik_on() needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Refused } {
-    let text = std.sys.Fs.read_text(TRAEFIK_OFF) ?? ""
-    std.sys.Fs.remove(TRAEFIK_OFF) catch { std.sys.IoError { .. } => fail cannot_change(TRAEFIK_OFF) }
-    wait_for_traefik() catch { Refused { code, cause, until, next } => {
-        // The next uninstall sees by this file that Traefik still has to come back.
-        std.sys.Fs.write_durable(TRAEFIK_OFF, std.bytes.of_str(text), .Stable) ?? ()
-        fail Refused { code, cause, until, next }
-    } }
+    // The next uninstall sees by this file that Traefik still has to come back.
+    std.sys.Fs.write_durable(TRAEFIK_WAITS, [], .Stable) catch { std.sys.IoError { .. } => fail cannot_change(TRAEFIK_WAITS) }
+    if exists(TRAEFIK_OFF) { std.sys.Fs.remove(TRAEFIK_OFF) catch { std.sys.IoError { .. } => fail cannot_change(TRAEFIK_OFF) } }
+    wait_for_traefik()?
+    std.sys.Fs.remove(TRAEFIK_WAITS) ?? ()
 }
 
 fn wait_for_traefik() needs { std.sys.Process, std.sys.Clock } fails { Refused } {
@@ -392,7 +430,7 @@ fn wait_for_traefik() needs { std.sys.Process, std.sys.Clock } fails { Refused }
 
 fn uninstall_service(with_data: bool, confirm: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Refused } {
     let has_cluster = read_access(DATA).is_some()
-    let traefik = exists(TRAEFIK_OFF)
+    let traefik = exists(TRAEFIK_OFF) || exists(TRAEFIK_WAITS)
     let has_service = exists(UNIT) || exists(PROGRAM)
     let has_data = with_data && (exists(DATA) || exists("/etc/nekyia") || exists(SYSTEM_LOGS))
     let effects = Effects { action: UNINSTALL, target: "nekyia", lines: [] }
@@ -400,22 +438,24 @@ fn uninstall_service(with_data: bool, confirm: str) -> str needs { std.sys.Proce
     if has_cluster { effects.lines.push("Removes the account nekyia and the GatewayClass nekyia from the cluster. Gateways and routes stay") }
     if traefik { effects.lines.push("Turns Traefik on again: removes $TRAEFIK_OFF and restarts k3s") }
     if has_data { effects.lines.push("Deletes $DATA, /etc/nekyia and $SYSTEM_LOGS, with all routes, allowed names, certificates and logs. This cannot be undone") } else if has_service { effects.lines.push("Keeps $DATA, /etc/nekyia and $SYSTEM_LOGS") }
+    if has_service && !has_data && exists(UNFINISHED) { effects.lines.push("Keeps $STATE_BEFORE, because the last upgrade, rollback or restore was cut off") }
     if effects.lines.is_empty() { return std.json.encode(ChangeAnswer { v: 1, ok: true }) }
     if unless_confirmed(effects, [], if with_data { "uninstall --with-data" } else { UNINSTALL }, confirm) is .Some(preview) { return preview }
     let warnings: Vec<str> = []
     with_log(effects, "UNINSTALL_FAILED", "sudo nekyia uninstall") { => try {
         if has_cluster {
             forget_cluster() catch { Refused { cause, .. } => warnings.push("$cause, so its account nekyia is still in the cluster") }
-            remove_tokens(DATA)?
-            let _ = run_system("rm", ["-f", "$DATA/saved/cluster.json"])?
+            for f in [DATA, "$DATA/saved"] { remove_tokens(f)? }
         }
+        // Older copies can hold it too.
+        for f in copies_before() { for part in ["data", "data/saved"] { remove_tokens("$f/$part")? } }
         // Stopped before Traefik starts, so that the ports are free.
         if exists(UNIT) { let _ = run_system("systemctl", ["stop", "nekyia"])? }
         if traefik { turn_traefik_on() catch { Refused { cause, .. } => fail Unfit { why: cause.clone() } } }
         remove_service()?
         if has_data {
-            let _ = run_system("rm", ["-r", "-f", DATA, "/etc/nekyia", SYSTEM_LOGS, STATE_BEFORE])?
-            for e in std.sys.Fs.list("/var/lib") ?? [] { if e.name.starts_with("nekyia-before-") { let _ = run_system("rm", ["-r", "-f", "/var/lib/${e.name}"])? } }
+            let _ = run_system("rm", ["-r", "-f", DATA, "/etc/nekyia", SYSTEM_LOGS, UNFINISHED])?
+            for f in copies_before() { let _ = run_system("rm", ["-r", "-f", f.clone()])? }
             if has_user() { let _ = run_system("userdel", ["nekyia"])? }
             // The group outlives its user while an agent is a member.
             if (run_system("getent", ["group", "nekyia"]) ?? "") != "" { let _ = run_system("groupdel", ["nekyia"])? }
@@ -432,7 +472,14 @@ const BACKUP_FILE: str = "nekyia-backup.json"
 
 /// Removes the access to the cluster from a data folder, also a copy that was not finished.
 fn remove_tokens(folder: str) needs { std.sys.Process, std.sys.Fs } fails { Unfit } {
-    for e in std.sys.Fs.list(folder) ?? [] { if e.name.contains(CLUSTER_FILE) { let _ = run_system("rm", ["-f", "$folder/${e.name}"])? } }
+    for e in std.sys.Fs.list(folder) ?? [] { if e.name.contains(CLUSTER_FILE) { let _ = run_system("rm", ["-r", "-f", "$folder/${e.name}"])? } }
+}
+
+/// The copies from before a change, also those of changes that were cut off.
+fn copies_before() -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    for e in std.sys.Fs.list("/var/lib") ?? [] { if e.name.starts_with("nekyia-before") { found.push("/var/lib/${e.name}") } }
+    found
 }
 
 fn backup_state(folder: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Refused } {
@@ -443,6 +490,14 @@ fn backup_state(folder: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys
     try {
         if !exists(folder) { fail Unfit { why: "The folder $folder does not exist" } }
         if exists(place) { fail Unfit { why: "$place exists already" } }
+        // `restore` would refuse it, and then it is too late.
+        if exists(ROUTES) {
+            let lines: Vec<str> = []
+            add_sums("/etc/nekyia", "routes", mut lines) catch {
+                std.sys.IoError { .. } => fail Unfit { why: "$ROUTES cannot be read" },
+                Unfit { why, .. } => fail Unfit { why },
+            }
+        }
         let _ = run_system("install", ["-d", "-m", "0700", place.clone()])?
         errdefer { let _ = run_system("rm", ["-r", "-f", place.clone()]) ?? "" }
         let _ = run_system("cp", ["-a", DATA, "$place/data"])?
@@ -450,6 +505,7 @@ fn backup_state(folder: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys
         remove_tokens("$place/data")?
         let _ = run_system("rm", ["-r", "-f", "$place/data/saved", "$place/data/data"])?
         if exists(ROUTES) { let _ = run_system("cp", ["-a", ROUTES, "$place/routes"])? }
+        let _ = sum_of_backup(place)?
         std.sys.write_text("$place/$BACKUP_FILE", std.json.encode(BackupInfo { v: 1, version: VERSION, time })) catch { std.sys.IoError { .. } => fail Unfit { why: "The backup cannot be written" } }
     } catch { Unfit { why, .. } => fail stopped("BACKUP_FAILED", why, "sudo nekyia backup FOLDER") }
     done_answer(effects, ["Certificates, their keys and the access to the cluster are not in it, because they are secret. Copy /etc/nekyia/certificates yourself, and run sudo nekyia connect after a restore on another server"])
@@ -477,7 +533,7 @@ fn add_sums(place: str, folder: str, mut lines: Vec<str>) needs { std.sys.Fs } f
         match e.kind {
             .Dir => add_sums(place, path, mut lines)?,
             .File => lines.push("${quoted(path)} ${sha256_hex(std.sys.Fs.read("$place/$path")?)}"),
-            _ => fail Unfit { why: "$path in the backup is a link or no file" },
+            _ => fail Unfit { why: "$path is a link or no file, and a backup can hold only files. Put the file itself there" },
         }
     }
 }
@@ -495,8 +551,12 @@ fn restore_state(place: str, confirm: str) -> str needs { std.sys.Process, std.s
     let info = try { std.json.decode<BackupInfo>(std.sys.Fs.read_text("$place/$BACKUP_FILE")?)? } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => fail stopped("BACKUP_FAILED", "$place is not a backup of Nekyia", "sudo nekyia backup FOLDER") }
     if version_parts(info.version).is_none() { fail stopped("BACKUP_FAILED", "The backup does not say which version made it", "sudo nekyia backup FOLDER") }
     if info.v != 1 || is_older(VERSION, info.version) { fail stopped("BACKUP_FAILED", "The backup was made by the newer version ${quoted(info.version)}", "upgrade Nekyia first") }
+    // The access to the cluster may stay in a copy that Nekyia itself made on this server.
+    let is_own_copy = std.path.normalize(place) == STATE_BEFORE || std.path.normalize(place).starts_with("$STATE_BEFORE-")
     let (allowed, sum) = try { (allowed_in(place)?, sum_of_backup(place)?) } catch { Unfit { why, .. } => fail stopped("BACKUP_FAILED", why, "sudo nekyia backup FOLDER") }
     let effects = Effects { action: RESTORE, target: place.clone(), lines: ["Replaces all allowed names, routes and earlier changes with those of ${quoted(info.time)}", allowed, "The files in the backup have the checksum ${sum[..16]}", "Open connections get ${GRACE_MS / 1000} seconds to finish", "If Nekyia is not healthy with them, those of now come back"] }
+    if exists("$place/data/paused.json") { effects.lines.push("The emergency stop is on afterwards, as in the backup") }
+    if is_own_copy { effects.lines.push(COPY_MOVES.clone()) } else { for l in cut_off_lines() { effects.lines.push(l.clone()) } }
     if unless_confirmed(effects, [], "restore ${shell_word(place)}", confirm) is .Some(preview) { return preview }
     with_log(effects, "BACKUP_FAILED", LOOK_AT_LOG) { => try {
         // Others may be able to change the backup, so it is checked again where only root can write.
@@ -505,28 +565,38 @@ fn restore_state(place: str, confirm: str) -> str needs { std.sys.Process, std.s
         defer { let _ = run_system("rm", ["-r", "-f", RESTORE_FROM]) ?? "" }
         for part in ["data", "routes"] { if exists("$place/$part") { let _ = run_system("cp", ["-a", "$place/$part", "$RESTORE_FROM/$part"])? } }
         if sum_of_backup(RESTORE_FROM)? != sum { fail Unfit { why: "The backup was changed after the preview. Nothing was changed" } }
-        remove_tokens("$RESTORE_FROM/data")?
+        if !is_own_copy { remove_tokens("$RESTORE_FROM/data")? }
         let _ = run_system("rm", ["-r", "-f", "$RESTORE_FROM/data/saved"])?
+        if !exists("$RESTORE_FROM/routes") { let _ = run_system("install", ["-d", "-m", "0755", "$RESTORE_FROM/routes"])? }
+        let brings_stop = exists("$RESTORE_FROM/data/paused.json")
+        // With this file, `save_state` moves the chosen copy aside and does not delete it.
+        if is_own_copy { std.sys.Fs.write_durable(UNFINISHED, [], .Stable) catch { std.sys.IoError { .. } => fail Unfit { why: "$UNFINISHED cannot be written" } } }
         save_state()?
+        let is_changed = false
         try {
-            let _ = run_system("systemctl", ["stop", "nekyia"])?
-            let _ = run_system("rm", ["-r", "-f", DATA, ROUTES])?
-            let _ = run_system("mv", ["-f", "$RESTORE_FROM/data", DATA])?
-            if exists("$RESTORE_FROM/routes") { let _ = run_system("mv", ["-f", "$RESTORE_FROM/routes", ROUTES])? } else { let _ = run_system("install", ["-d", "-m", "0755", ROUTES])? }
             // The cluster of this server is still the same.
-            if exists("$STATE_BEFORE/data/$CLUSTER_FILE") { let _ = run_system("cp", ["-a", "$STATE_BEFORE/data/$CLUSTER_FILE", DATA])? }
+            if exists("$STATE_BEFORE/data/$CLUSTER_FILE") { let _ = run_system("cp", ["-a", "$STATE_BEFORE/data/$CLUSTER_FILE", "$RESTORE_FROM/data"])? }
             // The number of the user can be another one than on the server of the backup.
-            let _ = run_system("chown", ["-R", "-h", "nekyia:nekyia", DATA])?
-            let _ = run_system("chown", ["-R", "-h", "root:root", ROUTES])?
-            let _ = run_system("chmod", ["0700", DATA])?
-            let _ = run_system("chmod", ["-R", "go-w", ROUTES])?
+            let _ = run_system("chown", ["-R", "-h", "nekyia:nekyia", "$RESTORE_FROM/data"])?
+            let _ = run_system("chown", ["-R", "-h", "root:root", "$RESTORE_FROM/routes"])?
+            let _ = run_system("chmod", ["0700", "$RESTORE_FROM/data"])?
+            let _ = run_system("chmod", ["-R", "go-w", "$RESTORE_FROM/routes"])?
+            // It can be on another disk, so the slow part comes before the change.
+            let _ = run_system("rm", ["-r", "-f", "$ROUTES.part"])?
+            let _ = run_system("mv", ["-f", "$RESTORE_FROM/routes", "$ROUTES.part"])?
+            let _ = run_system("systemctl", ["stop", "nekyia"])?
+            swap_in("$RESTORE_FROM/data", DATA)?
+            is_changed = true
+            swap_in("$ROUTES.part", ROUTES)?
             restart_service()?
             wait_healthy(VERSION, .None)?
         } catch { Unfit { why, .. } => {
             let _ = run_system("systemctl", ["stop", "nekyia"]) ?? ""
-            go_back(why)?
+            // An emergency stop from the backup does not count: nobody asked for it now.
+            if is_changed && brings_stop { let _ = run_system("rm", ["-r", "-f", "$DATA/paused.json"]) ?? "" }
+            go_back(why, [])?
             wait_healthy(VERSION, .None) catch { Unfit { why: also, .. } => fail Unfit { why: "$why. What was there before is back, but Nekyia is not well: $also" } }
-            fail Unfit { why: "$why. What was there before is back" }
+            fail Unfit { why: "$why. What was there before is back${if is_own_copy { ". The copy that you chose is in a folder whose name begins with $STATE_BEFORE" } else { "" }}" }
         } }
         end_change()
     } }?

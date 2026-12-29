@@ -103,6 +103,7 @@ fn fault_report(code: str, about: str, cause: str, move next: Step) -> FaultRepo
 fn known_faults(place: Place, k: Known) -> Vec<FaultReport> needs { Hub, Certificates, Log, std.sys.Fs, std.sys.Clock } {
     let found: Vec<FaultReport> = []
     if k.boundary_fault != "" { found.push(fault_report("BOUNDARY_DAMAGED", "${place.folders.data}/gateway.yaml", k.boundary_fault, Step { action: "repair this file, or remove it and use sudo nekyia allow NAME", needs: "owner" })) }
+    if std.sys.Fs.exists(UNFINISHED) ?? false { found.push(fault_report("CHANGE_CUT_OFF", STATE_BEFORE, "An upgrade, rollback or restore has not ended. The names and routes from before it are safe there", Step { action: "if names or routes are missing now, sudo nekyia restore $STATE_BEFORE", needs: "owner" })) }
     for f in k.faults {
         let made = is_made(place, f.path)
         let cause = "${if f.at == "" { "" } else { "${f.at}: " }}${f.why}. ${if f.kept { "The last working version is still served" } else { "Nothing of it is served" }}"
@@ -118,7 +119,7 @@ fn known_faults(place: Place, k: Known) -> Vec<FaultReport> needs { Hub, Certifi
         let about = "${v.route.space}/${v.route.name}"
         if v.accepted == "OutsideBoundary" {
             let name = if v.outside.is_empty() { "NAME" } else { v.outside[0].split(":")[0].clone() }
-            found.push(fault_report("OUTSIDE_BOUNDARY", about, "The owner has not allowed ${std.text.join(v.outside, ", ")}", Step { action: "sudo nekyia allow ${shell_word(name)}", needs: "owner" }))
+            found.push(fault_report("OUTSIDE_BOUNDARY", about, outside_text(v), Step { action: "sudo nekyia allow ${shell_word(name)}", needs: "owner" }))
         } else { found.push(fault_report("ROUTE_REFUSED", about, refusal_text(v), Step { action: "repair the route", needs: if v.source == .Cluster { "operate" } else { "owner" } })) }
     }
     let silent = Hub.silent()
@@ -151,10 +152,17 @@ fn refusal_text(v: Verdict) -> str {
         "NoMatchingParent" => "Its parentRefs name the Gateway ${v.gateway.space}/${v.gateway.name}, and Nekyia has no such Gateway, or not with that listener. For a route in a file it is default/nekyia, unless the owner chose another name in gateway.yaml",
         "NotAllowedByListeners" => "The listener does not take routes of this kind or from this namespace",
         "NoMatchingListenerHostname" => "No listener has one of its names",
-        "NameUsedByFile" => "A route from a file on the server has this name, and it goes before the cluster",
-        "TooManyMatches" => "The routes of the cluster together have more than $MAX_CLUSTER_ENTRIES names and matches",
         "UnsupportedValue" => "It asks for something that Nekyia cannot do",
-        _ => v.accepted.clone(),
+        _ => reason_text(v.accepted),
+    }
+}
+
+/// Why a name that the owner allowed is not served.
+fn reason_text(reason: str) -> str {
+    match reason {
+        "NameUsedByFile" => "A route from a file on the server has this name, and it goes before the cluster",
+        "TooManyMatches" => "The routes of its namespace together have more than $MAX_SPACE_ENTRIES names and matches, or those of the whole cluster more than $MAX_CLUSTER_ENTRIES",
+        _ => reason.clone(),
     }
 }
 
@@ -251,7 +259,7 @@ fn routes_answer(place: Place, call: ToolCall) -> str needs { Keeper } {
             let text = shorten("${entry_place(e)} goes to ${served_to(k.table.served[e.served])}", SHOWN_LENGTH)
             if !places.contains(text) { places.push(text) }
         }
-        let report = RouteReport { route: "${v.route.space}/${v.route.name}", from: if v.source == .Cluster { "cluster" } else if made.contains(v.route) { "nekyia" } else { "file" }, served: !places.is_empty(), places, more_places: 0, why_not: if v.accepted == "Accepted" { "" } else if v.accepted == "OutsideBoundary" { "The owner has not allowed ${std.text.join(v.outside, ", ")}" } else { refusal_text(v) } }
+        let report = RouteReport { route: "${v.route.space}/${v.route.name}", from: if v.source == .Cluster { "cluster" } else if made.contains(v.route) { "nekyia" } else { "file" }, served: !places.is_empty(), places, more_places: 0, why_not: if v.accepted == "Accepted" { if v.left_out_why == "" { "" } else { "A part of it is not served. ${reason_text(v.left_out_why)}" } } else if v.accepted == "OutsideBoundary" { outside_text(v) } else { refusal_text(v) } }
         if args.find != "" && !report.route.contains(args.find) && !report.places.any({ p => p.contains(args.find) }) && !report.why_not.contains(args.find) { continue }
         if report.places.len() > SHOWN_PLACES {
             report.more_places = report.places.len() - SHOWN_PLACES
@@ -340,6 +348,12 @@ fn explain_answer(call: ToolCall) -> str needs { Keeper, Hub } {
         answer.code = if allowed { "NO_ROUTE" } else { "OUTSIDE_BOUNDARY" }
         answer.cause = if allowed { "No route matches this name and path" } else { "The owner has not allowed this name" }
         for v in not_served(k.table) { if v.outside.any({ o => fits_host(o.split(":")[0], host) }) { answer.route = "${v.route.space}/${v.route.name}" } }
+        for v in k.table.verdicts {
+            if !allowed || !v.left_out.any({ o => fits_host(o, host) }) { continue }
+            answer.code = "ROUTE_REFUSED"
+            answer.cause = reason_text(v.left_out_why)
+            answer.route = "${v.route.space}/${v.route.name}"
+        }
         answer.closest = closest_routes(k.table, host)
     } else {
         let silent = Hub.silent()
@@ -356,6 +370,7 @@ fn explain_answer(call: ToolCall) -> str needs { Keeper, Hub } {
 fn next_for(code: str, host: str) -> Vec<Step> {
     match code {
         "NO_ROUTE" => [Step { action: "expose ${if is_host_name(host) { shell_word(host) } else { "NAME" }} --to ADDRESS:PORT", needs: "operate" }],
+        "ROUTE_REFUSED" => [Step { action: "repair the route", needs: "operate" }],
         "OUTSIDE_BOUNDARY" => [Step { action: "sudo nekyia allow ${if is_host_name(host) { shell_word(host) } else { "NAME" }}", needs: "owner" }],
         "SERVICE_UNREACHABLE" => [Step { action: "check that the service runs at the address and port of the route", needs: "operate" }],
         "CERTIFICATE_INVALID" => [Step { action: "status", needs: "read" }, Step { action: "put a certificate for this name into the folder", needs: "owner" }],

@@ -151,13 +151,18 @@ fn route_status(item: ClusterItem, verdicts: Vec<Verdict>, now: str) -> Option<s
 const SHOWN_OUTSIDE: u64 = 10
 
 fn accepted_text(v: Verdict) -> str {
-    if v.accepted == "Accepted" && v.outside.is_empty() { return "Nekyia serves this route" }
+    let is_served = v.accepted == "Accepted"
+    if is_served && v.outside.is_empty() { return if v.left_out_why == "" { "Nekyia serves this route" } else { "Nekyia serves a part of this route. ${reason_text(v.left_out_why)}" } }
     if v.outside.is_empty() { return "Nekyia does not serve this route: ${refusal_text(v)}" }
     let name = v.outside[0].split(":")[0].clone()
-    // Kubernetes refuses a message that is too long.
+    "${if is_served { "Nekyia serves a part of this route. " } else { "" }}${outside_text(v)}. The owner can do that with sudo nekyia allow ${shell_word(name)}"
+}
+
+/// Kubernetes refuses a message that is too long, so this shows only the first names.
+fn outside_text(v: Verdict) -> str {
     let shown = v.outside.slice(0, std.num.min(v.outside.len(), SHOWN_OUTSIDE))
-    let more = if v.outside.len() > SHOWN_OUTSIDE { " and ${v.outside.len() - SHOWN_OUTSIDE} more" } else { "" }
-    "${if v.accepted == "Accepted" { "Nekyia serves a part of this route. " } else { "" }}The owner has not allowed ${std.text.join(shown, ", ")}$more. The owner can do that with sudo nekyia allow ${shell_word(name)}"
+    let more = v.outside.len() - shown.len() + v.more_outside
+    "The owner has not allowed ${std.text.join(shown, ", ")}${if more > 0 { " and $more more" } else { "" }}"
 }
 
 fn resolved_text(reason: str) -> str {
@@ -196,7 +201,8 @@ fn gateway_status(item: ClusterItem, world: World, table: Table, g: Gateway, fac
 /// The state of each listener of a Gateway.
 fn listener_states(world: World, table: Table, g: Gateway, facts: StatusFacts, old: Vec<ListenerState>, generation: u64, now: str) -> Vec<ListenerState> {
     let states: Vec<ListenerState> = []
-    for l in g.listeners {
+    for at in 0..g.listeners.len() {
+        let l = g.listeners[at].clone()
         let before = old.find({ o => o.name == l.name }).map { move o => o.conditions.clone() }
         let had: Vec<Condition> = before ?? []
         let kind: str = if l.protocol == .Some(.Tls) { "TLSRoute" } else { "HTTPRoute" }
@@ -212,7 +218,7 @@ fn listener_states(world: World, table: Table, g: Gateway, facts: StatusFacts, o
         if resolved.0 != "ResolvedRefs" || accepted.0 != "Accepted" { running = ("Invalid", "This listener is not valid") }
         if l.protocol is .Some(p) && running.0 == "Programmed" && allowed_names(facts.boundary, l.host, l.port, p).is_empty() { running = ("OutsideBoundary", "The owner has not allowed ${if l.host == "" { "any name" } else { l.host.clone() }} on port ${l.port}") }
         let attached: Vec<(Id, bool)> = []
-        for v in table.verdicts { if v.source == .Cluster && v.gateway == g.meta.id && v.listeners.contains(l.name) && !attached.any({ a => a.0 == v.route && a.1 == v.tls }) { attached.push((v.route.clone(), v.tls)) } }
+        for v in table.verdicts { if v.source == .Cluster && v.gateway == g.meta.id && v.listeners.contains(at) && !attached.any({ a => a.0 == v.route && a.1 == v.tls }) { attached.push((v.route.clone(), v.tls)) } }
         let conditions: Vec<Condition> = [
             condition("Accepted", accepted.0 == "Accepted", accepted, generation, had, now),
             condition("Programmed", running.0 == "Programmed", running, generation, had, now),
