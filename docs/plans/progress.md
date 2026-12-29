@@ -15,8 +15,8 @@ Read [the assignment](first-version.md) first, then continue from "Next".
 | 3 | Traffic | done, [reviewed](../reviews/traffic.md) |
 | 4 | Encryption | done, [reviewed](../reviews/traffic.md) |
 | 5 | Agent interface | done, [reviewed](../reviews/agent.md) |
-| 6 | Kubernetes | busy: `connect` works on a real k3s, 47 of 50 official tests passed in the second full run, the other three pass alone after a repair, a full run follows |
-| 7 | Install, upgrade, rollback, uninstall | busy: on Debian 12 everything passed on GitHub except that uninstalling left the group behind, which is repaired. The other systems follow |
+| 6 | Kubernetes | busy: built, and all 50 official tests pass. The review by a second agent is missing |
+| 7 | Install, upgrade, rollback, uninstall | busy: everything passes on Debian 12 on both processors. The other systems, the machine itself and k3s follow, then the review |
 | 8 | Operator skill, documents and the full list | busy: `docs/tools.md` is made from the program, the skills are blocked |
 
 ## Testing and when it is done
@@ -25,7 +25,7 @@ The list from [the design](../design.md). A box is ticked only after the command
 
 | | Point | Command that proves it | Last result |
 |---|---|---|---|
-| [ ] | Official Gateway API tests: core `HTTPRoute` and passing on TLS | | Not tested |
+| [x] | Official Gateway API tests: core `HTTPRoute` and passing on TLS | `tools/conformance.sh RESULT_FILE` on real k3s | 50 ran, 0 failed, GitHub run 52413756164, x86-64 and arm64. [Saved result](../conformance/README.md) |
 | [x] | A 10 GB download and an hour-long WebSocket, memory under the limit | `python3 tools/traffic-test.py target/nekyia 10 3600` | Passed on GitHub, run 52399365133, 2026-12-29 00:30, for an earlier commit. Highest memory 4.6 MB on x86-64 and 4.1 MB on arm64, also with a 10 GB upload |
 | [x] | Routes keep working with the cluster off and after a restart | `tools/cluster-test.py target/nekyia` on real k3s | Passed, GitHub `cluster` run 52412641720, x86-64 and arm64 |
 | [x] | A route outside the boundary is refused, from a file and from the cluster | `python3 tools/traffic-test.py target/nekyia`, `tools/cluster-test.py target/nekyia` on real k3s | Passed, GitHub `cluster` run 52412641720, x86-64 and arm64. From a file: GitHub `traffic` run 52399365133 |

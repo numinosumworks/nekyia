@@ -1,0 +1,33 @@
+apiVersion: gateway.networking.k8s.io/v1
+date: "2026-12-29T00:09:50Z"
+gatewayAPIChannel: standard
+gatewayAPIVersion: v1.7.1
+implementation:
+  contact:
+  - https://github.com/numinosumworks/nekyia/issues
+  organization: numinosumworks
+  project: nekyia
+  url: https://github.com/numinosumworks/nekyia
+  version: 0.1.0
+kind: ConformanceReport
+mode: default
+profiles:
+- core:
+    result: success
+    statistics:
+      Failed: 0
+      Passed: 40
+      Skipped: 0
+  name: GATEWAY-HTTP
+  summary: Core tests succeeded.
+- core:
+    result: success
+    statistics:
+      Failed: 0
+      Passed: 21
+      Skipped: 0
+  name: GATEWAY-TLS
+  summary: Core tests succeeded.
+succeededProvisionalTests:
+- GatewayPreserveForeignConditions
+- HTTPRoutePreserveForeignStatus

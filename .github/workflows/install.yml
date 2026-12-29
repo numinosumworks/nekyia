@@ -53,17 +53,20 @@ jobs:
           tools/make-test-releases.sh "$RUNNER_TEMP/releases"
       - name: Install, upgrade, break and remove it on each supported system
         run: |
+          failed=
           for system in debian:12 debian:13 ubuntu:24.04 ubuntu:26.04; do
             echo "::group::$system"
             docker build --quiet --build-arg "BASE=$system" --file tools/system.Dockerfile --tag nekyia-system tools
             docker run --detach --name system --privileged --cgroupns=private --tmpfs /run --tmpfs /tmp nekyia-system
             docker cp "$RUNNER_TEMP/releases" system:/releases
             docker cp tools/install-test.py system:/install-test.py
-            docker exec system systemctl is-system-running --wait || true
-            docker exec system python3 /install-test.py /releases
+            # The test compares files before and after, so the start must be over.
+            timeout 120 sh -c 'until docker exec system systemctl is-system-running | grep -qE "^(running|degraded)$"; do sleep 1; done'
+            docker exec system python3 /install-test.py /releases || failed="$failed $system"
             docker rm --force system
             echo "::endgroup::"
           done
+          [ -z "$failed" ] || { echo "failed on:$failed"; exit 1; }
       - name: The same on this machine
         run: sudo python3 tools/install-test.py "$RUNNER_TEMP/releases"
       - name: Install k3s as a service

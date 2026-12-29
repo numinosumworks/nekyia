@@ -95,9 +95,6 @@ def machine():
                 continue
             for name in folders + files:
                 path = os.path.join(folder, name)
-                # systemd writes there when the machine starts and when somebody logs in.
-                if path == "/run/utmp":
-                    continue
                 try:
                     state = os.lstat(path)
                     # The lists of users have copies that end in a dash, with the state before.
