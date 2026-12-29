@@ -8,7 +8,9 @@ const DATA: str = "/var/lib/nekyia"
 const ROUTES: str = "/etc/nekyia/routes"
 /// What was there before the last upgrade or restore.
 const STATE_BEFORE: str = "/var/lib/nekyia-before"
-/// Changes to the server itself. The running Nekyia does not write here, so the two never meet.
+/// The log of changes to the server itself. Only root may change this folder: in the data folder,
+/// a service that was taken over could put a link there and let root write elsewhere.
+const SYSTEM_LOGS: str = "/var/log/nekyia"
 const SYSTEM_LOG: str = "system-changes.log"
 /// How long a new version has until it answers.
 const HEALTHY_NS: u64 = 30_000_000_000
@@ -189,7 +191,7 @@ fn change_program(candidate: str, version: str, before: Option<StatusReport>) ne
 /// Who started `sudo`, for the log. The rights never depend on this.
 fn log_system(effects: Effects, result: str) needs { std.sys.Fs, std.sys.Clock } {
     let line = Change { time: std.time.format_rfc3339(std.sys.Clock.wall()), user: "root", via: "command", action: effects.action.clone(), target: effects.target.clone(), lines: if result == "" { effects.lines.clone() } else { [] }, result: result.clone() }
-    add_line(DATA, SYSTEM_LOG, std.json.encode(line), .Flushed) ?? ()
+    add_line(SYSTEM_LOGS, SYSTEM_LOG, std.json.encode(line), .Flushed) ?? ()
 }
 
 /// The preview, when `confirm` is not the value for exactly these effects.
@@ -232,6 +234,7 @@ fn install_service() -> str needs { std.sys.Process, std.sys.Fs, std.sys.Unix, s
         if !has_user() { let _ = run_system("useradd", ["--system", "--user-group", "--home-dir", DATA, "--no-create-home", "--shell", "/usr/sbin/nologin", "nekyia"])? }
         let _ = run_system("install", ["-d", "-m", "0700", "-o", "nekyia", "-g", "nekyia", DATA])?
         let _ = run_system("install", ["-d", "-m", "0755", "/etc/nekyia", ROUTES])?
+        let _ = run_system("install", ["-d", "-m", "0750", "-o", "root", "-g", "root", SYSTEM_LOGS])?
         let _ = run_system("install", ["-d", "-m", "0750", "-g", "nekyia", "/etc/nekyia/certificates"])?
         put_program(std.sys.Process.self_path()?, PROGRAM)?
         write_unit(SERVICE)?
@@ -346,12 +349,12 @@ fn uninstall_service(with_data: bool, confirm: str) -> str needs { std.sys.Proce
     let has_cluster = read_access(DATA).is_some()
     let traefik = exists(TRAEFIK_OFF)
     let has_service = exists(UNIT) || exists(PROGRAM)
-    let has_data = with_data && (exists(DATA) || exists("/etc/nekyia"))
+    let has_data = with_data && (exists(DATA) || exists("/etc/nekyia") || exists(SYSTEM_LOGS))
     let effects = Effects { action: UNINSTALL, target: "nekyia", lines: [] }
     if has_service { effects.lines.push("Stops Nekyia and removes its program and its service. No route is served any more") }
     if has_cluster { effects.lines.push("Removes the account nekyia and the GatewayClass nekyia from the cluster. Gateways and routes stay") }
     if traefik { effects.lines.push("Turns Traefik on again: removes $TRAEFIK_OFF and restarts k3s") }
-    if has_data { effects.lines.push("Deletes $DATA and /etc/nekyia, with all routes, allowed names, certificates and logs. This cannot be undone") } else if has_service { effects.lines.push("Keeps $DATA and /etc/nekyia") }
+    if has_data { effects.lines.push("Deletes $DATA, /etc/nekyia and $SYSTEM_LOGS, with all routes, allowed names, certificates and logs. This cannot be undone") } else if has_service { effects.lines.push("Keeps $DATA, /etc/nekyia and $SYSTEM_LOGS") }
     if effects.lines.is_empty() { return std.json.encode(ChangeAnswer { v: 1, ok: true }) }
     if unless_confirmed(effects, [], if with_data { "uninstall --with-data" } else { UNINSTALL }, confirm) is .Some(preview) { return preview }
     let warnings: Vec<str> = []
@@ -365,7 +368,7 @@ fn uninstall_service(with_data: bool, confirm: str) -> str needs { std.sys.Proce
         if traefik { turn_traefik_on() catch { Refused { cause, .. } => fail Unfit { why: cause.clone() } } }
         remove_service()?
         if has_data {
-            let _ = run_system("rm", ["-r", "-f", DATA, "/etc/nekyia"])?
+            let _ = run_system("rm", ["-r", "-f", DATA, "/etc/nekyia", SYSTEM_LOGS])?
             if has_user() { let _ = run_system("userdel", ["nekyia"])? }
             // The group outlives its user while an agent is a member.
             if (run_system("getent", ["group", "nekyia"]) ?? "") != "" { let _ = run_system("groupdel", ["nekyia"])? }
@@ -415,8 +418,8 @@ fn restore_state(place: str, confirm: str) -> str needs { std.sys.Process, std.s
             // The cluster of this server is still the same.
             if exists("$STATE_BEFORE/data/$CLUSTER_FILE") { let _ = run_system("cp", ["-a", "$STATE_BEFORE/data/$CLUSTER_FILE", DATA])? }
             // The number of the user can be another one than on the server of the backup.
-            let _ = run_system("chown", ["-R", "nekyia:nekyia", DATA])?
-            let _ = run_system("chown", ["-R", "root:root", ROUTES])?
+            let _ = run_system("chown", ["-R", "-h", "nekyia:nekyia", DATA])?
+            let _ = run_system("chown", ["-R", "-h", "root:root", ROUTES])?
             restart_service()?
             wait_healthy(VERSION, .None)?
         } catch { Unfit { why, .. } => {

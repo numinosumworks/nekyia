@@ -88,7 +88,7 @@ def active():
 def machine():
     """What an installation could leave behind: the files of the system, users, groups and services."""
     found = {}
-    for top in ("/etc", "/usr/local", "/var/lib", "/run", "/opt", "/srv"):
+    for top in ("/etc", "/usr/local", "/var/lib", "/run", "/var/log/nekyia", "/opt", "/srv"):
         for folder, folders, files in os.walk(top):
             if any(folder.startswith(skip) for skip in ("/var/lib/rancher", "/var/lib/kubelet", "/var/lib/systemd", "/run/", "/var/lib/cni", "/var/lib/private")):
                 folders.clear()
@@ -209,9 +209,11 @@ answer = confirmed("rollback")
 check("rollback goes back to the version before", answer.get("changed") and version() == "0.1.0" and get() == (200, "hello"), answer)
 check("a name that was taken away stays away", "old.example" not in json.dumps(nekyia("status")["boundary"]), nekyia("status"))
 check("a second rollback goes forward again", confirmed("rollback").get("changed") and version() == "0.2.0")
-log = open("/var/lib/nekyia/system-changes.log").read()
+log = open("/var/log/nekyia/system-changes.log").read()
 check("every change is in the log, with its result", all(text in log for text in ('"action":"install"', '"action":"upgrade"', '"action":"rollback"', '"result":"done"', '"result":"failed: ')), log)
-check("the agent cannot change that log", run("sh", "-c", "echo x >> /var/lib/nekyia/system-changes.log", user="agent").returncode != 0)
+folder = os.stat("/var/log/nekyia")
+check("the service cannot change that log either", folder.st_uid == 0 and folder.st_mode & 0o022 == 0 and run("sh", "-c", "echo x >> /var/log/nekyia/system-changes.log", user="nekyia").returncode != 0, oct(folder.st_mode))
+check("the agent cannot change that log", run("sh", "-c", "echo x >> /var/log/nekyia/system-changes.log", user="agent").returncode != 0)
 
 # Backup and restore.
 place = os.path.join(RELEASES, "backups")
