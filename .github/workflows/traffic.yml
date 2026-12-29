@@ -48,6 +48,6 @@ jobs:
           uname -m
           blood --version
           clang --version
-      - run: blood build nekyia.main -o target/nekyia
+      - run: blood build nekyia.main --opt z -o target/nekyia
       - name: Pass 10 GB in both directions, and hold a WebSocket for an hour
         run: python3 tools/traffic-test.py target/nekyia 10 3600

@@ -48,6 +48,7 @@ The list from [the design](../design.md). A box is ticked only after the command
 | Bodies are copied by Nekyia itself, not by Blood's web server | Blood's web server keeps uploads in memory, and its `Spool` option is not finished |
 | Nekyia reads the start of a request itself instead of with `http.next_head` | Blood's reader refuses methods it does not know, such as `PROPFIND`, which calendars and file servers need |
 | Slow and large tests run on GitHub's machines | The owner's Mac was short of memory the whole evening |
+| The program is built with `--opt z`, which makes the smallest one | On the Mac 2.3 MB instead of 3.8 MB. A new HTTPS connection takes about a third more processor time, and no clear difference was seen in the rest |
 | At most 1024 connections, with at most about 64 KB waiting in each buffer | Keeps memory limited. With 1024 visitors that all read slowly at the same time, it can still pass 50 MB |
 | The address of the visitor is not sent to services, and what a visitor claims about it is removed | Blood does not report the address without C code, and services trust these headers |
 | Parts of a route that Nekyia does not know make the route refused | Serving half of what a route says can open more than its author wanted |

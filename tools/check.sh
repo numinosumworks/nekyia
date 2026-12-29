@@ -9,6 +9,6 @@ git diff --exit-code package.lock
 blood check
 blood lint
 blood test
-blood build nekyia.main -o target/nekyia
+blood build nekyia.main --opt z -o target/nekyia
 tools/check-errors.sh
 python3 tools/make-docs.py target/nekyia --check
