@@ -16,8 +16,8 @@ Read [the assignment](first-version.md) first, then continue from "Next".
 | 4 | Encryption | done, [reviewed](../reviews/traffic.md) |
 | 5 | Agent interface | done, [reviewed](../reviews/agent.md) |
 | 6 | Kubernetes | busy: built, and all 50 official tests pass. The review by a second agent is missing |
-| 7 | Install, upgrade, rollback, uninstall | busy: everything passes on the four systems in containers on both processors, and on GitHub's x86-64 machine, also beside k3s (run 52418955410). On GitHub's arm64 machine another program uses port 443, so Nekyia refuses to install. The review follows |
-| 8 | Operator skill, documents and the full list | busy: `docs/tools.md` is made from the program, the skills are blocked |
+| 7 | Install, upgrade, rollback, uninstall | busy: everything passes on the four systems in containers on both processors, and on GitHub's x86-64 machine, also beside k3s (run 52418955410). GitHub's arm64 machine has its own proxy on `127.0.0.2:443`, so there Nekyia must refuse, and k3s is tested in a container. The review follows |
+| 8 | Operator skill, documents and the full list | busy: `docs/tools.md` is made from the program, the machine and the check for the fresh-agent test are ready and tried with a scripted repair, the skills are blocked |
 
 ## Testing and when it is done
 
@@ -83,6 +83,6 @@ The list from [the design](../design.md). A box is ticked only after the command
 
 ## Next
 
-1. Find the program that uses port 443 on GitHub's arm64 machine, and make the `install` run pass there without loosening the test.
+1. Read the GitHub run `install`, also for k3s in a container on arm64, and repair what is red.
 2. A second agent reviews steps 6 and 7. The Mac was too short of memory for new agents, so this waits until it is not.
-3. The skills, when the owner allows those files, and then the fresh-agent test.
+3. The skills, when the owner allows those files. Then the test in `evals/fresh-agent.md`.

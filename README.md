@@ -20,6 +20,18 @@ You decide which names and ports may be open. An agent adds the routes inside th
 
 It works without Kubernetes, with routes from files, and with [k3s](https://k3s.io) 1.37 or newer. It runs on Debian 12 and 13 and Ubuntu 24.04 and 26.04, on x86-64 and arm64.
 
+## Installing it
+
+There is no release yet, so this does not work today. After the first release, on a server with systemd:
+
+```sh
+curl -fsSLO https://github.com/numinosumworks/nekyia/releases/latest/download/install.sh
+sudo sh install.sh
+sudo nekyia allow '*.home.example'
+```
+
+`install.sh` checks the signature before it runs anything, and `allow` shows first what it opens. Your agent then works as a user in the group `nekyia`, without `sudo`. [Tools](docs/tools.md) has the commands to upgrade, go back, back up and uninstall.
+
 ## Who it is for
 
 One person with a home server or a few machines, and an AI agent that looks after them.

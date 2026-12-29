@@ -212,7 +212,7 @@ fn change_text(a: ChangeAnswer, socket: str) -> str {
         lines.push("Nothing to change")
     }
     for warning in a.warnings { lines.push("Warning: $warning") }
-    if a.changed { for step in a.next { lines.push("To undo it: nekyia ${step.action}") } }
+    if a.changed { for step in a.next { lines.push(if step.needs == "owner" { "Next: ${step.action}" } else { "To undo it: nekyia ${step.action}" }) } }
     if a.confirm != "" {
         let place = if socket == DEFAULT_SOCKET { "" } else { " --socket ${shell_word(socket)}" }
         lines.push("To confirm: ${if a.next[0].needs == "owner" { "sudo " } else { "" }}nekyia ${a.next[0].action}$place")

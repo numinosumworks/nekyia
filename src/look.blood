@@ -148,7 +148,7 @@ fn known_faults(place: Place, k: Known) -> Vec<FaultReport> needs { Hub, Certifi
 
 fn refusal_text(v: Verdict) -> str {
     match v.accepted {
-        "NoMatchingParent" => "Its parentRefs name no Gateway or listener of Nekyia. The Gateway is ${v.gateway.space}/${v.gateway.name} in the route",
+        "NoMatchingParent" => "Its parentRefs name the Gateway ${v.gateway.space}/${v.gateway.name}, and Nekyia has no such Gateway, or not with that listener. For a route in a file it is default/nekyia, unless the owner chose another name in gateway.yaml",
         "NotAllowedByListeners" => "The listener does not take routes of this kind or from this namespace",
         "NoMatchingListenerHostname" => "No listener has one of its names",
         "UnsupportedValue" => "It asks for something that Nekyia cannot do",

@@ -166,6 +166,7 @@ if PORT_USED:
 done = install()
 check("one command installs Nekyia", done.returncode == 0 and active() == "active", done)
 check("the installation says what the agent may not have", "without a password" in done.stdout and "usermod" in done.stdout, done.stdout)
+check("it says what comes next", "Next: sudo nekyia allow" in done.stdout, done.stdout)
 check("it says when Traefik may be in the way", ("Traefik" in done.stdout) == K3S, done.stdout)
 check("a second time, nothing changes", install().returncode == 0 and version() == "0.1.0")
 listening = run("ss", "-Hltnp").stdout
