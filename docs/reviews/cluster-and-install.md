@@ -61,4 +61,71 @@ This review has two parts. The tests below were written from the design, the dec
 
 ## Findings
 
-Not written yet. The code has not been opened.
+The code was read at commit d9140f7. `src/review_install_tests.blood` holds 21 tests, of which 14 pass and 7 fail. Each failing test shows a finding below, and stays failing until the fault is repaired. Until then `tools/check.sh` fails too.
+
+The tests use files in memory, a clock for tests, and a fake for `cp`, `rm`, `mv`, `install` and `systemctl`. No server, container or cluster was used. "Seen" means that a test showed it. "Read" means that nothing was run.
+
+Run them with `blood test src/review_install_tests.blood -k "review: "`.
+
+### Serious
+
+**1. After an interrupted upgrade, the version before cannot be found** (I11, seen). `src/install.blood:168-189` puts the new program in its place and then waits up to 30 seconds for it. The version before is only at `previous.old` until the end, and `rollback` looks only at `previous` (line 317). When the power fails or the session ends in between, the new version stays, although nobody checked it. `rollback` then answers `NO_VERSION_BEFORE`, or goes back two versions (read). A second `upgrade` says that there is nothing to do (line 294, read).
+Test: "after a power failure during an upgrade, rollback still finds the version before".
+
+**2. Trying again after a failure can destroy all names and routes** (I11 and I12, seen). `put_state_back` (`src/install.blood:159-165`) deletes the data before it copies the saved state back. If that copy fails, for example on a full disk, the saved state is the only one left. The next `upgrade`, `rollback` or `restore` begins with `save_state`, which deletes it (line 152). No answer warns about this or names the folder (read). After such a failure the service is also not started again (lines 181-184, read).
+Test: "when the copy cannot be put back, trying again does not destroy it".
+
+**3. A failed upgrade ends the emergency stop** (I13 and I15, seen). The state is copied while the service still runs. A `pause` that comes while the new version is checked is gone when the old state is put back (`src/install.blood:173` and `183`, and `427` for `restore`). The same holds for a `disallow` and for lines in the log of changes (read).
+Test: "an emergency stop that starts during an upgrade stays on when the upgrade fails".
+
+**4. A second `uninstall` forgets that Traefik is still off** (I17, seen). `turn_traefik_on` (`src/install.blood:337-346`) removes its file first and starts k3s afterwards. If that start fails, the answer says to run `uninstall` again. The second run no longer sees the file (line 350), says that it is done, and does not mention Traefik. The home then has no gateway.
+Test: "uninstall says so when Traefik does not come back, also the second time".
+
+**5. to 8.** These have a way to use them, so their details are in the private file and not here:
+
+- 5: Which route wins when a file and the cluster serve the same name needs a second look (`src/table.blood`, seen).
+- 6: The size of the table of routes has no limit (`src/table.blood`, seen).
+- 7: The answer to somebody without rights needs a second look (`src/install.blood`, seen).
+- 8: The preview of `restore` does not say enough (`src/install.blood`, seen).
+
+### Small
+
+- **9.** `connect` accepts an address without a server, with a user and a password, with `?` or `#`, with a space, and with a line break (`src/follow.blood:24-27`, seen). Only the owner can give one. Test: "connect takes only an address that is encrypted and has no user in it".
+- **10.** `restore` accepts a backup with the version `99.0`, `new` or nothing, because an unclear version does not count as newer (`src/install.blood:408`, seen). Test: "a backup without a clear version is refused".
+- **11.** Extra characters after the signature of a release are ignored (`src/release.blood:39-45`, seen). The program itself is still checked, so this changes nothing that runs. Test: "there is only one way to write a release".
+- **12.** `restore` waits only for the right version to answer, and does not check ports and routes as an upgrade does (`src/install.blood:424`, read). After a failed `restore` it says that everything is back, without checking (line 429, read).
+- **13.** `uninstall` removes the access to the cluster also when the account there could not be removed. If a later step fails, the warning about the account is lost, and a second run does not try again (`src/install.blood:362-365`, read).
+- **14.** `install` answers that all is well when the program and the unit exist, also if an earlier run stopped before the service was started (`src/install.blood:223-226`, read).
+- **15.** A change by root goes on when it cannot be logged (`src/install.blood:194`, read). A change by an agent is refused then.
+- **16.** `connect` ignores the answer when Nekyia gives no confirm value for the new account, and goes on to turn Traefik off (`src/connect.blood:236-242`, read).
+- **17.** There is no command to disconnect a cluster (read).
+- **18.** `tools/make-release.sh` does not check the form of the version, so it can make a release that nobody can install (read).
+- **19.** The service has no limit on its memory (`SERVICE` in `src/install.blood`, read).
+- **20.** Five smaller points about the status, backups, the size of lists and the addresses of services are in the private file.
+
+### Checked and found good
+
+By a test that passes:
+
+- No Gateway or route of the cluster serves a name or port outside the boundary (K1, K2, K3).
+- Only an exact `ReferenceGrant` opens a service in another namespace (K5), and namespaces and labels of a listener are kept (K6).
+- An `EndpointSlice` with an address of this server's loopback, a link-local or a multicast address is not used, and neither is an `ExternalName` (K8).
+- A Gateway cannot name a certificate outside its folder or of another namespace (K10).
+- The token is in no preview, answer or log, and only the owner connects, not during the emergency stop (K12, K18, K19).
+- A broken list is refused, and an empty list that is valid removes the routes (K15, K21).
+- A saved copy that was changed cannot open more than the boundary (K17).
+- A changed head of a release is refused, also when it is signed again with other line ends, numbers or lines (I4).
+- A new version counts as healthy only with every port and every route (I10), and one that does not answer is taken back with its state.
+- `rollback`, `upgrade` and `restore` are refused during the emergency stop (I15).
+- `uninstall` works with the cluster off and says that the account stays (I17), and leaves a Traefik alone that Nekyia did not turn off (I18).
+
+By reading only:
+
+- The client follows no redirect, so the token goes to no other server (K16). It trusts only the authority of the cluster (K14).
+- The signature is checked before anything in a release is used, and the program is written from memory, so a file that is replaced in between does not matter (I1, I2, I6).
+- `install.sh` runs nothing before its checks, also when it is cut off (I21).
+- The workflow has rights to read only, uses no secrets, and pins its actions to commits (I23). Its base images are pinned by tag and not by digest.
+
+### Not checked
+
+Nothing was run on a real server, with systemd, with k3s, or in a container. That leaves open: a real full disk and a real power failure (I11, I12), links in the folders of the service (I7), a wrong or expired certificate against a real server (K14), status conflicts with other controllers (K20), a `connect` that stops halfway (K22), and `install.sh` with another `PATH` (I21). `tools/cluster-test.py`, the conformance tools and `cluster.yml` were not read.
