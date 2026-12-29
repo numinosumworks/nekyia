@@ -138,3 +138,25 @@ test "an answer is written for the visitor" {
     write_answer(mut out, a, [], "GET", true, false)
     assert out.to_str()? == "HTTP/1.1 200 Fine\r\nServer: x\r\nConnection: close\r\n\r\n"
 }
+
+test "only an answer with a certain end leaves a connection for the next request" {
+    for good in ["Content-Length: 2\r\n", "Content-Length: 0\r\n", "Transfer-Encoding: chunked\r\n", "Connection: keep-alive\r\nContent-Length: 2\r\n"] {
+        assert answer_of("HTTP/1.1 200 OK\r\n$good\r\n", "GET")?.lasts
+    }
+    for bad in ["", "Connection: close\r\nContent-Length: 2\r\n", "Connection: x, Close\r\nContent-Length: 2\r\n", "Content-Length: 2\r\nTransfer-Encoding: chunked\r\n"] {
+        assert !answer_of("HTTP/1.1 200 OK\r\n$bad\r\n", "GET")?.lasts
+    }
+    for start in ["HTTP/1.0 200 OK", "HTTP/1.1 103 Early", "HTTP/1.1 101 Switch", "HTTP/1.1 204 No Content", "HTTP/1.1 304 Not Modified"] {
+        assert !answer_of("$start\r\nContent-Length: 0\r\n\r\n", "GET")?.lasts
+    }
+}
+
+test "only a request that does no harm twice uses a connection again" {
+    let host = "Host: a.b\r\n"
+    for good in ["GET / HTTP/1.1\r\n$host", "OPTIONS / HTTP/1.1\r\n$host", "GET / HTTP/1.1\r\n${host}Authorization: Bearer x\r\n", "GET / HTTP/1.1\r\n${host}authorization: basic x\r\n"] {
+        assert may_share(request("$good\r\n")?)
+    }
+    for bad in ["HEAD / HTTP/1.1\r\n$host", "POST / HTTP/1.1\r\n$host", "DELETE / HTTP/1.1\r\n$host", "GET / HTTP/1.1\r\n${host}Content-Length: 2\r\n", "GET / HTTP/1.1\r\n${host}Authorization: NTLM x\r\n", "GET / HTTP/1.1\r\n${host}Authorization: Negotiate x\r\n"] {
+        assert !may_share(request("$bad\r\n")?)
+    }
+}

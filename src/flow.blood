@@ -81,6 +81,14 @@ pub struct Flow {
     changes: Vec<HeaderChange> = [],
     /// The connection to the service is no longer needed.
     release: bool = false,
+    /// The request may use a connection that served another one.
+    shares: bool = false,
+    /// The request once more, while it uses such a connection. The service can close that at any time.
+    copy: Option<Vec<u8>> = .None,
+    /// The answer that passes ends clearly, and the service keeps the connection.
+    lasts: bool = false,
+    /// With `release`: the connection can serve another request, to this address.
+    spare: Option<std.sys.SocketAddr> = .None,
     /// The name an encrypted connection asks for.
     name: str = "",
 }
@@ -207,6 +215,8 @@ priv fn begin_request(mut f: Flow, move r: Request) needs { Gate } {
             f.targets = targets.clone()
             f.changes = answer.clone()
             write_request(mut f.to_service, r, request, f.secure)
+            f.shares = may_share(r)
+            f.lasts = false
             f.stage = .Connect
         }
         .Redirect { to, prefix } => {
@@ -277,6 +287,9 @@ priv fn end_request(mut f: Flow, keep: bool) {
     if f.from_client.len() == 0 { f.from_client = std.bytes.Bytes.new() }
     f.service_ended = false
     f.release = true
+    f.spare = .None
+    f.shares = false
+    f.copy = .None
     f.request = .None
     f.request_body = .None
     f.answer_body = .None
@@ -295,6 +308,25 @@ priv fn reached(mut f: Flow) needs { Gate } {
     f.to_service.push_bytes(f.from_client)
     f.from_client.clear()
     f.stage = .Tunnel
+}
+
+/// The same, with one that served another request before.
+priv fn reached_again(mut f: Flow) needs { Gate } {
+    f.copy = .Some(f.to_service.view_of().to_vec())
+    reached(mut f)
+}
+
+/// The service closed a connection that served another request, and sent nothing for this one. It gets
+/// the request once more, on a new connection.
+priv fn send_again(mut f: Flow, copy: Vec<u8>) {
+    f.copy = .None
+    f.shares = false
+    f.to_service.clear()
+    f.to_service.push_bytes(copy)
+    f.service_ended = false
+    f.release = true
+    f.spare = .None
+    f.stage = .Connect
 }
 
 /// The connection to `targets[tried]` cannot be made, or takes too long.
@@ -385,7 +417,10 @@ priv fn pass(mut f: Flow) -> bool needs { Gate } {
         f.answer_body = .None
     }
     if f.answer_body is .None {
+        let is_spare = f.lasts && !f.service_ended && f.from_service.len() == 0 && f.to_service.len() == 0
+        let target = f.targets[f.tried]
         end_request(mut f, f.keep)
+        if is_spare { f.spare = .Some(target) }
         return true
     }
     moved
@@ -399,6 +434,10 @@ priv fn start_answer(mut f: Flow) -> bool needs { Gate } {
     match read_answer(f.from_service, r.method) {
         .More => {
             if !f.service_ended { return false }
+            if f.from_service.len() == 0 && f.copy.clone() is .Some(copy) {
+                send_again(mut f, copy)
+                return false
+            }
             fault_page(mut f, bad)
         }
         .Bad => fault_page(mut f, Fault { cause: "The answer of the service does not follow the rules of HTTP", ..bad }),
@@ -408,13 +447,17 @@ priv fn start_answer(mut f: Flow) -> bool needs { Gate } {
                 return true
             }
             f.from_service.consume(end)
+            f.copy = .None
             if answer.status < 200 {
+                // Nobody asked for these, so who knows what follows.
+                f.shares = false
                 // An old visitor does not know these.
                 if !r.is_old { write_answer(mut f.to_client, answer, f.changes, r.method, r.is_old, true) }
                 if answer.status == 101 { f.stage = .Tunnel }
                 return true
             }
             f.answered = true
+            f.lasts = f.shares && answer.lasts
             // The rest of the request would be taken for the next one.
             f.keep = f.keep && f.request_body is .None
             f.answer_body = answer.body.clone()

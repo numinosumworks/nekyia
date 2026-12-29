@@ -2,7 +2,7 @@ name: traffic
 
 on:
   pull_request:
-    paths: [src/**, tools/traffic-test.py, .github/workflows/traffic.yml, package.lock]
+    paths: [src/**, tools/traffic-test.py, tools/reuse-test.py, .github/workflows/traffic.yml, package.lock]
 
 permissions:
   contents: read
@@ -49,5 +49,7 @@ jobs:
           blood --version
           clang --version
       - run: blood build nekyia.main --opt z -o target/nekyia
+      - name: Give every visitor its own answer
+        run: python3 tools/reuse-test.py target/nekyia
       - name: Pass 10 GB in both directions, and hold a WebSocket for an hour
         run: python3 tools/traffic-test.py target/nekyia 10 3600

@@ -45,6 +45,8 @@ pub struct Answer {
     /// The length that the service gave, also when no data follows.
     length: str,
     websocket: bool,
+    /// The connection can take another request after this answer.
+    lasts: bool,
 }
 
 pub enum ReadAnswer {
@@ -258,6 +260,14 @@ priv fn write_headers(mut out: std.bytes.Bytes, headers: Vec<Header>) {
     }
 }
 
+/// Whether the request may use a connection that served another one. It must do no harm when it is sent
+/// twice, because the service can close such a connection at any time.
+priv fn may_share(r: Request) -> bool {
+    if r.method != "GET" && r.method != "OPTIONS" || !(r.body is .None) || r.websocket { return false }
+    // Some ways to log in, such as NTLM, belong to the connection and not to the request.
+    !r.headers.any({ h => std.text.eq_ignore_ascii_case(h.name, "Authorization") && !["basic ", "bearer ", "digest "].any({ s => std.text.lower(h.value).starts_with(s) }) })
+}
+
 /// Writes the request for the service, from what was understood.
 priv fn write_request(mut out: std.bytes.Bytes, r: Request, changes: Vec<HeaderChange>, secure: bool) {
     let headers = r.headers.clone()
@@ -272,7 +282,7 @@ priv fn write_request(mut out: std.bytes.Bytes, r: Request, changes: Vec<HeaderC
         // Some services wait for data when a POST does not say that there is none.
         .None | .UntilEnd => if r.method == "POST" || r.method == "PUT" || r.method == "PATCH" { out.push_str("Content-Length: 0\r\n") },
     }
-    out.push_str(if r.websocket { "Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n" } else { "Connection: close\r\n\r\n" })
+    out.push_str(if r.websocket { "Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n" } else if may_share(r) { "\r\n" } else { "Connection: close\r\n\r\n" })
 }
 
 /// Reads the start of the answer to a request with this method.
@@ -306,7 +316,11 @@ priv fn parse_answer(text: [u8], method: str) -> Answer fails { Unclear } {
     } else {
         .Length(n)
     }
-    Answer { status, reason: if line.len() > 13 { line[13..].clone() } else { "" }, headers: c.headers.clone(), body, length, websocket: std.text.lower(c.upgrade) == "websocket" }
+    // Only when it is certain where the answer ends. Otherwise the rest of it would be taken for the
+    // answer to the next request, which can come from another visitor.
+    let is_clear = if body is .Chunked { .. } { c.lengths.is_empty() } else { body is .Length(_) || body is .None && n == 0 && length.len() > 0 }
+    let lasts = is_clear && line.starts_with("HTTP/1.1 ") && status >= 200 && status != 204 && status != 304 && !c.words.contains("close")
+    Answer { status, lasts, reason: if line.len() > 13 { line[13..].clone() } else { "" }, headers: c.headers.clone(), body, length, websocket: std.text.lower(c.upgrade) == "websocket" }
 }
 
 /// Writes the start of an answer for the visitor. An old visitor does not know chunks, so its data
