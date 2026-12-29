@@ -15,7 +15,7 @@ Every answer that is not `ok` has a fixed code, a plain cause and what to do nex
 | `STORE_FAILED` | Something could not be written to the disk | Check that the disk is not full |
 | `DATA_UNREADABLE` | The data folder cannot be read or changed | The owner checks the folder and its rights |
 | `TRAFFIC_STOPPED` | The network gave an error that Nekyia cannot handle, so it stopped | The system starts it again. If it repeats, use `report` |
-| `CERTIFICATE_INVALID` | A certificate is damaged, expired, or does not fit its key or its names. The one before it stays in use | Repair the certificate in the folder, or check the program that makes it |
+| `CERTIFICATE_INVALID` | A certificate is damaged, expired, made for a certificate authority, or does not fit its key or its names. The one before it stays in use | Repair the certificate in the folder, or check the program that makes it |
 | `HTTPS_NOT_SAFE` | This server has a public address. Blood's encryption is not audited, so Nekyia opens no HTTPS there | Use Nekyia on a server at home, or let the service do its own encryption |
 | `CLUSTER_UNREACHABLE` | The cluster cannot be read, so its routes cannot be updated. The saved ones are still served | Check that the cluster runs. If it was installed again, the owner runs `sudo nekyia connect` |
 | `TOO_MANY_CALLS` | One user has too many programs that ask Nekyia at the same time | Try again in a few seconds |

@@ -239,6 +239,8 @@ priv fn make_server(chain: Vec<u8>, key: Vec<u8>) -> tls.TlsServer fails { Unfit
         tls.ServerConfigError.KeyMismatch => fail Unfit { why: "the key does not belong to it" },
         tls.ServerConfigError.EncryptedKey => fail Unfit { why: "the key has a password" },
         tls.ServerConfigError.UnsupportedKey => fail Unfit { why: "this kind of key is not supported" },
+        // `openssl req -x509` makes such a certificate when nothing else is asked for.
+        tls.ServerConfigError.BadChain { fault: tls.CertError.CaAsLeaf, .. } => fail Unfit { why: "it is made for a certificate authority and not for a server. With openssl req -x509, add -addext basicConstraints=critical,CA:FALSE" },
         _ => fail Unfit { why: "it is damaged, or its chain is not complete" },
     }
 }

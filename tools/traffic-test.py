@@ -398,6 +398,12 @@ for why, make in {
     check(why + " leaves the old one working", https()[1] == print_of(second) and https_status("app.home.example") == 200)
 use(second)
 
+authority = folder + "/new-authority"
+subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "2", "-subj", "/CN=ca", "-addext", "subjectAltName=DNS:ca.home.example",
+                "-keyout", authority + ".key", "-out", authority + ".crt"], check=True, capture_output=True)
+use(authority, "authority")
+check("a certificate of an authority is refused with the reason", soon(lambda: "made for a certificate authority" in open(data + "/events.log").read()))
+
 messages = 0
 def websocket():
     global messages
