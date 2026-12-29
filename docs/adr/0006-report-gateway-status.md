@@ -1,6 +1,6 @@
 # 0006. Write the status of Gateways, and read no Secrets
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-28
 
 ## Context

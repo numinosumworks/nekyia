@@ -9,4 +9,4 @@ The important choices in this project, and why they were made. How and when to w
 | [0003](0003-use-gateway-api-files.md) | Read Gateway API files, with or without a cluster | Accepted |
 | [0004](0004-keep-encryption-at-home.md) | Use Blood's encryption only on the home network | Accepted |
 | [0005](0005-undo-and-sudo.md) | Undo for agents, sudo for the owner | Accepted |
-| [0006](0006-report-gateway-status.md) | Write the status of Gateways, and read no Secrets | Proposed |
+| [0006](0006-report-gateway-status.md) | Write the status of Gateways, and read no Secrets | Accepted |
