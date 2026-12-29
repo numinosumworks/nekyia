@@ -195,7 +195,7 @@ class Gateway:
         self.name = name
         run("docker", "rm", "--force", "gateway")
         more = ["--user", f"{os.getuid()}:{os.getgid()}", "--volume", f"{program}:/program:ro"] if name == "Nekyia" else ["--user", "0:0"]
-        run("docker", "create", "--name", "gateway", "--network", "host", "--cpuset-cpus", GATEWAY_CPU, "--memory", "1g", "--ulimit", "nofile=16384:16384",
+        run("docker", "create", "--name", "gateway", "--network", "host", "--cpuset-cpus", GATEWAY_CPU, "--memory", "1g", "--ulimit", "nofile=65536:65536",
             "--volume", f"{folder}/{place}:/c", *more, IMAGES[name], *COMMANDS[name])
         run("docker", "start", "gateway")
         end = time.time() + 30
@@ -315,11 +315,14 @@ def sizes(name):
 
 
 prepare()
-run("docker", "run", "--detach", "--name", "service", "--network", "host", "--cpuset-cpus", SERVICE_CPU, "--ulimit", "nofile=32768:32768", "--volume", f"{folder}/service:/c:ro",
+run("docker", "run", "--detach", "--name", "service", "--network", "host", "--cpuset-cpus", SERVICE_CPU, "--ulimit", "nofile=65536:65536", "--volume", f"{folder}/service:/c:ro",
     IMAGES["nginx"], "nginx", "-g", "daemon off;", "-c", "/c/nginx.conf")
 time.sleep(2)
 names = list(IMAGES)
 result = {"machine": run("lscpu"), "kernel": os.uname().release, "images": IMAGES, "rounds": rounds, "sizes": {n: sizes(n) for n in names}, "direct": [], "runs": {n: [] for n in names}}
+# A setting that does not work shows here, and not after half an hour.
+for name in names:
+    for place in ["few", "many"]: Gateway(name, place).stop()
 for i in range(rounds):
     result["direct"].append({**load(SERVICE, "-c", str(VISITORS)), "new": load(SERVICE, "-c", str(VISITORS), "--disable-keepalive")["each_second"], "big_mb_s": big(SERVICE)})
     first = i * 2 % len(names)
