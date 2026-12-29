@@ -138,7 +138,7 @@ New ways to mix up visitors, all without a mix-up:
 
 **6. A silent visitor keeps a service that takes one connection at a time · medium · seen**
 
-`src/traffic.blood:534` and `:65`, since 095c8d4. The first look missed it.
+`src/traffic.blood:534` and `:68`, since 095c8d4. The first look missed it.
 
 Some small services handle one connection until it ends, such as Python's own `HTTPServer` and simple devices. Nekyia now keeps the connection for about 4 seconds after an answer, and everybody else waits. A browser opens several connections at once. With 6 of them and one request each, the answers came after:
 
