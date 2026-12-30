@@ -122,3 +122,5 @@ What else was tried:
 `tools/review-release.sh` has a case for findings 8 and 9, and ends with 1 until they are repaired. The workflow `release` runs it, so that fails too until then. With a repaired copy of the script it ended with 0. It ran on macOS and in a container with Debian 13.
 
 Not checked: a real run with the real `gh`, `install.sh` as a whole, and `tools/make-test-releases.sh`, which now uses `--part`. The workflow `install` runs the last two, and was still waiting for this commit. The other points under "Not checked" above still hold.
+
+**Repaired** by the author of the scripts on 2026-12-30: 8 and 9. `tools/sign-release.sh` renames all four files before it prints, and removes older ones only after the files and the key are checked. `tools/review-release.sh` ends with 0 again.

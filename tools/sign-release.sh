@@ -21,8 +21,6 @@ with_key() { printf '%s\n' "$key" | openssl "$@"; }
 
 work=$(mktemp -d)
 trap 'rm -r "$work"; rm -f "$folder"/nekyia-linux-*.part' EXIT
-# What is there afterwards comes from this time.
-rm -f "$folder"/*.release
 
 names=
 for processor in x86_64 arm64; do
@@ -43,6 +41,8 @@ grep -q "^const RELEASE_KEY: str = \"$public\"\$" src/release.blood || { echo "s
 grep -qxF "PUBLIC_KEY='$line'" install.sh || { echo "install.sh has another key" >&2; exit 1; }
 version=$(sed -n 's/^const VERSION: str = "\(.*\)"$/\1/p' src/main.blood)
 
+# The folder and the key are right. What is there afterwards comes from this time.
+rm -f "$folder"/*.release
 printf '%s\n' '-----BEGIN PUBLIC KEY-----' "$line" '-----END PUBLIC KEY-----' > "$work/public"
 for name in $names; do
     unsigned="$folder/$name.unsigned"
@@ -73,7 +73,5 @@ for name in $names; do
     openssl pkeyutl -verify -pubin -inkey "$work/public" -rawin -in "$work/text" -sigfile "$work/signature" > /dev/null
     tail -n +7 "$part" | cmp -s - "$work/program" || { echo "$part was not written well. Nothing was signed" >&2; exit 1; }
 done
-for name in $names; do
-    mv "$folder/$name.part" "$folder/$name.release"
-    echo "ok: $folder/$name.release, version $version"
-done
+for name in $names; do mv "$folder/$name.part" "$folder/$name.release"; done
+for name in $names; do echo "ok: $folder/$name.release, version $version"; done
