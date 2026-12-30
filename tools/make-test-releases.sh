@@ -26,7 +26,7 @@ make() {
         sed -i "$4" "$copy/src/$3"
         if cmp -s "$copy/src/$3" "$work/before"; then echo "the change for $1 does not fit any more" >&2; exit 1; fi
     fi
-    (cd "$copy" && blood pkg fetch > /dev/null && tools/make-release.sh "$folder/$1" && tools/sign-release.sh "$folder/$1" < "$work/key")
+    (cd "$copy" && blood pkg fetch > /dev/null && tools/make-release.sh "$folder/$1" && tools/sign-release.sh "$folder/$1" --part < "$work/key")
     mv "$folder/$1"/*.release "$folder/$1.release"
     rm "$folder/$1"/*.unsigned
     rmdir "$folder/$1"

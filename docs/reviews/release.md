@@ -85,3 +85,12 @@ Signing worked in `sh`, `dash` and `bash` on macOS with OpenSSL 4.1.1, and in co
 - The real key, the password manager and its command, as agreed.
 - Who may write to the repository, and how the owner's account is protected.
 - Whether two builds of one commit give the same program.
+
+## Repairs
+
+Added by the author of the scripts on 2026-12-30, and not reviewed again.
+
+- **1, 2 and 4** are repaired. `tools/sign-release.sh` signs all four files or none, reads each finished file again, and removes older ones first. `tools/fetch-release.sh` leaves nothing behind when a download is not complete. `tools/review-release.sh` now ends with 0, and the workflow `release` runs it.
+- **3** is repaired: the steps in the skill have a new order and the missing parts.
+- **6** in part: `install.sh` now says which version it installs. The rest is for the owner to decide.
+- **5 and 7** stay as they are.

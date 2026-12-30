@@ -63,6 +63,7 @@ openssl pkeyutl -verify -pubin -inkey "$work/key" -rawin -in "$work/text" -sigfi
 tail -n +7 "$work/release" > "$work/nekyia"
 [ "sha256 $(sha256sum "$work/nekyia" | cut -d ' ' -f 1)" = "$(sed -n 5p "$work/text")" ] || fail "the program in the release is damaged"
 
+echo "This is Nekyia $(sed -n '2s/^version //p' "$work/text"), and its signature is right"
 chmod 0755 "$work/nekyia"
 "$work/nekyia" version > /dev/null || fail "the program does not run on this processor"
 "$work/nekyia" install

@@ -20,5 +20,12 @@ found=$(gh run view "$run" --repo "$repository" --json workflowName,event,headBr
 [ "$found" = "release workflow_dispatch main $commit success" ] || { echo "run $run is not a finished release build of this commit on main: $found" >&2; exit 1; }
 
 mkdir "$folder"
+trap 'rm -r "$folder"' EXIT # Half a download must not stay.
 for processor in x86_64 arm64; do gh run download "$run" --repo "$repository" --name "release-$processor" --dir "$folder"; done
+for processor in x86_64 arm64; do
+    for name in "nekyia-linux-$processor" "nekyia-linux-$processor-older"; do
+        [ -f "$folder/$name.unsigned" ] || { echo "run $run has no $name.unsigned" >&2; exit 1; }
+    done
+done
+trap - EXIT
 echo "ok: $folder has the files of run $run, commit $commit"
