@@ -10,7 +10,7 @@
 
 A small gateway for homelabs, built for AI agents to install, run and repair. Written in [Blood](https://blood-lang.org).
 
-> **Status: being built.** The first version is written and being tested. There is no release yet. [The progress file](docs/plans/progress.md) says what was tested, and with which result.
+> **Status: first version, 0.1.0.** [The progress file](docs/plans/progress.md) says what was tested, and with which result.
 
 ## What it does
 
@@ -22,7 +22,7 @@ It works without Kubernetes, with routes from files, and with [k3s](https://k3s.
 
 ## Installing it
 
-There is no release yet, so this does not work today. After the first release, on a server with systemd:
+On a server with systemd:
 
 ```sh
 curl -fsSLO https://github.com/numinosumworks/nekyia/releases/latest/download/install.sh

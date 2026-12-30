@@ -20,8 +20,8 @@ What Nekyia can do, what comes next and what stays out. The order can change, an
 The features are finished. These steps are for the owner:
 
 - [ ] Check that the name Nekyia is free
-- [ ] Make the signing key, and put its public half in `src/release.blood` and `install.sh`
-- [ ] Decide whether Nekyia learns new addresses of pods during an emergency stop. Without that, a service whose pod restarts can fail until `sudo nekyia resume`
+- [x] Make the signing key, and put its public half in `src/release.blood` and `install.sh`
+- [x] Leave one limit for later: Nekyia does not learn new addresses of pods during an emergency stop, so a service whose pod restarts can fail until `sudo nekyia resume`
 - [ ] Delete the throwaway program: `proof/` and `.github/workflows/proof.yml`
 - [ ] Publish
 

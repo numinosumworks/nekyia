@@ -55,5 +55,8 @@ Only the owner releases, and only the owner has the signing key.
 
 1. All workflows are green on the commit, and the fresh-agent test passed and is saved in `evals/fresh-agent.md`.
 2. `VERSION` in `src/main.blood` and `CHANGELOG.md` have the new version.
-3. The public key is in `src/release.blood` and in `install.sh`. Both are empty until the first release.
-4. On each processor, the owner runs `tools/make-release.sh KEY_FILE FOLDER`, and once more with `--older`.
+3. The public key is in `src/release.blood` and in `install.sh`. The owner has the other half, and agents never read it.
+4. The owner starts the workflow `release` on `main`. It builds four files without a signature: two processors, each also for older ones.
+5. The owner downloads them into one folder and signs them on their own computer: `COMMAND_THAT_SHOWS_THE_KEY | tools/sign-release.sh FOLDER`. The key never goes to GitHub.
+6. The owner tries a signed file on a server with `sudo sh install.sh --file FILE`.
+7. The owner publishes a release with the tag `vVERSION`, on the commit that was built, with the four `.release` files and `install.sh`.

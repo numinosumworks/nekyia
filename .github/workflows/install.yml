@@ -2,7 +2,7 @@ name: install
 
 on:
   pull_request:
-    paths: [src/**, install.sh, tools/install-test.py, tools/make-*.sh, tools/system.Dockerfile, .github/workflows/install.yml, package.lock]
+    paths: [src/**, install.sh, tools/install-test.py, tools/make-*.sh, tools/sign-release.sh, tools/system.Dockerfile, .github/workflows/install.yml, package.lock]
 
 permissions:
   contents: read

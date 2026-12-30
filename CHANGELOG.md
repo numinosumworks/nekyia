@@ -2,7 +2,7 @@
 
 What changed in each release, for the people and agents who use Nekyia. Versions follow [Semantic Versioning](https://semver.org/).
 
-## 0.1.0 (not released yet)
+## 0.1.0
 
 The first version. For home networks only: Nekyia must not face the internet.
 
