@@ -43,7 +43,7 @@ One person with a home server or a few machines, and an AI agent that looks afte
 
 In the Odyssey, Odysseus offers blood so that the dead can speak, and he decides who may come near. That rite is called a nekyia. Carl Jung used the word for the descent into the unconscious.
 
-Nekyia is one of the [Numinosum Works](https://numinosum.works) projects for homelabs. Each one works on its own.
+Nekyia is one of the [Numinosum Works](https://numinosum.works) projects for homelabs, with [Tinctura](https://github.com/numinosumworks/tinctura), [Sigillum](https://github.com/numinosumworks/sigillum), [Rosarium](https://github.com/numinosumworks/rosarium), [Vas](https://github.com/numinosumworks/vas), [Circulatio](https://github.com/numinosumworks/circulatio) and [Draconis](https://github.com/numinosumworks/draconis). Each one works on its own.
 
 ## Licence
 
