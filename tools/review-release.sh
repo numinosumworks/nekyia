@@ -49,6 +49,7 @@ all() {
     done
 }
 sign() { sh "$copy/tools/sign-release.sh" "$1" < "$work/key" > "$work/out" 2>&1; }
+all_or_none() { [ "$1" = 0 ] || [ "$1" = 4 ]; }
 none() { [ -z "$(find "$1" -name '*.release')" ]; }
 
 echo program > "$work/program"
@@ -99,4 +100,16 @@ if [ -d "$work/half" ]; then
 else
     echo "ok: 2: a failed download leaves no folder behind"
 fi
+
+# Finding 8: the line `ok` cannot be written, such as in `sign-release.sh FOLDER > FILE` on a full disk.
+all "$work/closed" "$work/program"
+sh "$copy/tools/sign-release.sh" "$work/closed" < "$work/key" >&- 2> /dev/null || true
+count=$(find "$work/closed" -name '*.release' | wc -l | tr -d ' ')
+expect "8: there are four .release files or none when the output cannot be written" all_or_none "$count"
+
+# Finding 9: a wrong folder, with signed files of an earlier version and nothing to sign.
+mkdir "$work/earlier"
+echo signed > "$work/earlier/nekyia-linux-x86_64.release"
+if sign "$work/earlier"; then echo "a folder with nothing to sign was signed" >&2; exit 2; fi
+expect "9: a folder with nothing to sign keeps its .release files" [ -e "$work/earlier/nekyia-linux-x86_64.release" ]
 exit "$failed"

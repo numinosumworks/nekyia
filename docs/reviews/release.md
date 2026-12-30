@@ -94,3 +94,31 @@ Added by the author of the scripts on 2026-12-30, and not reviewed again.
 - **3** is repaired: the steps in the skill have a new order and the missing parts.
 - **6** in part: `install.sh` now says which version it installs. The rest is for the owner to decide.
 - **5 and 7** stay as they are.
+
+## Second look
+
+2026-12-30 · the same reviewer, commit `fe6c153` compared with `d80f420`
+
+**Nothing serious was found.** Findings 1 to 4 are repaired, except for one rare case of "all four files or none". The repairs bring one small new fault. Neither lets a wrong program be signed or installed, and neither shows the key.
+
+| Question | Verdict |
+|---|---|
+| 1. Are findings 1 to 4 repaired? | **Yes, with one exception (finding 8).** A full disk, a damaged last file, a missing file, an unknown file and a failure of `openssl` each left no `.release` and no `.part` file. `sh -x` and an exported `key` no longer show the key (seen) |
+| 2. Did the repairs bring new faults? | **One small one (finding 9).** The rest holds, see below |
+| 3. Are the steps in the skill complete and in the right order? | **Yes** (read) |
+
+**8. One of the four files can stay when the output cannot be written (low, seen).** `tools/sign-release.sh` prints a line after each rename. When that fails, such as with `> FILE` on a full disk, the script stops with an error after the first file, and one good `.release` file stays. A rename that fails halfway would do the same (read). Repair: rename all four first, and print afterwards.
+
+**9. A wrong folder loses its `.release` files (low, seen).** The script removes `*.release` before it checks anything. A folder with the signed files of an earlier version and nothing to sign is emptied. The same happens when the password manager gives no key. Files that were published can be downloaded again. Repair: remove them only after the files and the key are checked.
+
+What else was tried:
+
+- **Folder names** with a space, a quote, a line break or `*` work, and a neighbouring folder that fits the `*` is not touched. An empty name, a folder that does not exist and a name that starts with `-` are refused (seen).
+- **`--part`** signs what is there. Any other second word asks for all four files (seen).
+- **The trap in `tools/fetch-release.sh`** removes a download that failed, and never a folder that was there before (seen, with pretend programs). After an interruption in `dash`, half a folder can stay. Signing refuses it when a file is missing or cut off. An interrupted signing in `dash` leaves only a `.part` file (seen).
+- **The new line in `install.sh`** shows the version from the signed text, after the signature and the checksum are checked. `tools/install-test.py` does not need the output to be JSON (read).
+- **The new step in the workflow `release`** needs no rights and leaves nothing for the build. The workflow passed for this commit on x86-64 and arm64 (seen).
+
+`tools/review-release.sh` has a case for findings 8 and 9, and ends with 1 until they are repaired. The workflow `release` runs it, so that fails too until then. With a repaired copy of the script it ended with 0. It ran on macOS and in a container with Debian 13.
+
+Not checked: a real run with the real `gh`, `install.sh` as a whole, and `tools/make-test-releases.sh`, which now uses `--part`. The workflow `install` runs the last two, and was still waiting for this commit. The other points under "Not checked" above still hold.
