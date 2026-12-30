@@ -276,9 +276,10 @@ place = os.path.join(RELEASES, "backups")
 os.makedirs(place, exist_ok=True)
 other = "/var/lib/nekyia/routes/other"
 open(other, "w").close()
+there = os.listdir(place)
 for answer in (nekyia("backup", place), confirmed("rollback")):
     check("a file of another user in the data stops a copy", answer.get("ok") is False and other in answer.get("cause", ""), answer)
-check("nothing changed then", version() == "0.2.0" and get() == (200, "hello") and os.listdir(place) == [], os.listdir(place))
+check("nothing changed then", version() == "0.2.0" and get() == (200, "hello") and os.listdir(place) == there, (there, os.listdir(place)))
 os.remove(other)
 answer = nekyia("backup", place)
 saved = answer.get("effects", {}).get("target", "")
