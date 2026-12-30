@@ -47,6 +47,7 @@ One person with a home server or a few machines, and an AI agent that looks afte
 | Document | What it holds |
 |---|---|
 | [Design](docs/design.md) | What Nekyia does, how it works and when it is done |
+| [Roadmap](docs/roadmap.md) | What Nekyia can do, what comes next and what stays out |
 | [Tools](docs/tools.md) | Every command, for agents and for the owner |
 | [Error codes](docs/errors.md) | What each one means and what to do |
 | [Benchmark](docs/benchmark.md) | Size, memory and speed next to five other gateways |
