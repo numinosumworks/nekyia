@@ -444,3 +444,30 @@ All 50 older public tests of the review pass, and none was changed. The 16 tests
 - The full chain of 50 to a read by the service was not driven from a test; the copy and the `chown` were shown in a container.
 - Whether `cp` on the owner's real system behaves as coreutils 9.7 did.
 - `tools/cluster-test.py`, `tools/fake-cluster-test.py`, `tools/install-test.py`, `install.sh`, `tools/make-release.sh`, and the benchmark, as asked.
+
+## Sixth look
+
+2026-12-30 · by the reviewer, who did not write the repairs. This is a short look, as asked.
+
+This looks at commit 46f5a5d. No serious fault is left; I found nothing new to report, and I added no test file, because there is nothing failing to show. All 52 older public tests of the review pass unchanged, and so do the author's 23 tests, including the new ones. "Seen" means a test or a command showed it, "read" that nothing was run.
+
+1. **Is 50 (F4) repaired?** Yes (seen). `copy_data` copies the data folder and then runs `find COPY ! -user nekyia -print -quit`, and uses the copy only when nothing is found. I tried to break it in a container, the same way as in the fifth look: over 400 copies while the service kept swapping a sub-folder for a link to a folder of root, every copy that pulled in a file of root was refused, and no copy that was used held one. `cp -a` keeps the owner, so a file of root in a copy is always caught; the service cannot make root own a copied file, a hard link to a file of root is refused by the kernel and still belongs to root, and the copy is checked in a folder only root can reach, so it cannot change between the copy and the `find`. The two places where root copies the data folder while the service runs, `save_state_and` and `backup_state`, both use this guard. A neutral note is in the private file.
+
+2. **Are 48, 49, 51, 52 and 53 repaired?** Yes.
+   - 48: `lacks` now also compares the route files in `$DATA/routes`, so a route that `expose` made and that is lost is noticed (seen, my earlier test "routes made with expose that are still lost are not forgotten" now passes).
+   - 49: the preview of a `restore` now names the good copy whenever the chosen folder is not it, so the owner is warned before restoring a stale own copy (seen, my earlier test "the preview of a restore says when another copy is the good one" now passes).
+   - 51: the refusal for a link in an own copy now says to remove it with `sudo rm`, instead of telling the owner to put the file itself there (read).
+   - 52: `protect_keys` sets the folder of the keys to `2750 root:nekyia-keys` on every upgrade and rollback, not only on a fresh install, so a folder left with the group `nekyia` is corrected. `key_reader_lines` warns after install and upgrade when the group `nekyia-keys` has members, and says how to remove each (read).
+   - 53: `connect --config` now reads the file and the certificate of the authority with `read_regular`, which refuses a device or a pipe that could go on forever (read).
+
+3. **Did these repairs bring new faults?** None that is serious.
+   - `protect_keys` on every change of the program resets the folder of the keys each time. It runs as root on a folder that only root can reach, so it is safe; it does undo a group or mode that the owner set there by hand, which is at most a small surprise (read).
+   - `key_reader_lines` shows the member names of the group and the command to remove them. The names are not secret, and Nekyia does not run the command, so following it only removes a reader (read).
+   - The advice in the new messages (`sudo rm` a named file in an own copy, `sudo gpasswd --delete`) is safe to follow: each names one path or one user, quoted (read).
+   - `read_regular` in `connect` is bounded and refuses a device or pipe. It still follows a link and reads the named file as root, but only the owner can run `connect`, and a part of the file never reaches an answer (read).
+   - Small, not new: when `find` in `copy_data` itself fails, the half-made copy in `$STATE_BEFORE.part` is left behind, because it is removed only when a foreign file is found. This wastes space and is not a security problem (read).
+
+### Not checked
+
+- Nothing was run with systemd, k3s, a real cluster, a real full disk or a real power failure. The commands for 50 were run in `debian:13-slim` and the container was stopped; whether `cp` and `find` on the owner\'s real system behave the same was not checked.
+- `tools/install-test.py`, `install.sh`, `tools/make-release.sh`, and the benchmark.
