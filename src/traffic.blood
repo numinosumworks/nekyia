@@ -1,0 +1,585 @@
+namespace nekyia
+
+const MAX_CONNECTIONS: u64 = 1024
+
+/// How long each part may take, in milliseconds.
+@derive(Copy)
+pub struct Patience {
+    /// For the whole start of a request.
+    start: u64 = 30_000,
+    /// Between two requests.
+    between: u64 = 75_000,
+    /// For a connection to a service.
+    connect: u64 = 5_000,
+    /// Without any data in either direction. WebSockets and streams can be silent for long.
+    silent: u64 = 7_200_000,
+    /// Without any data while the visitor still has to send the rest of a request.
+    upload: u64 = 60_000,
+    /// For the visitor to close after the last answer.
+    last: u64 = 5_000,
+}
+
+/// One end of a connection, and what the system was asked to watch there.
+linear struct End { fd: Option<std.os.Fd>, watched: u8 = 0, told: bool = false }
+
+/// The encryption between the visitor and Nekyia.
+linear enum Lock {
+    /// Nekyia does not open the data, or there is no encryption.
+    Off,
+    Starting { hs: tls.ServerHandshake },
+    On { session: tls.Session },
+}
+
+linear struct Conn {
+    flow: Flow,
+    lock: Lock,
+    /// Encrypted data, only while `lock` is not `.Off`.
+    wire_in: std.bytes.Bytes,
+    wire_out: std.bytes.Bytes,
+    wire_ended: bool = false,
+    /// The visitor was told, inside the encryption, that nothing more comes.
+    closed: bool = false,
+    client: End,
+    service: End,
+    connecting: bool = false,
+    /// Its turn ended while there was more to do. The system does not report that.
+    again: bool = false,
+    /// When data last moved.
+    moved_at: u64 = 0,
+    /// When it is closed, unless something happens before.
+    deadline: u64,
+    /// Tells this connection apart from an earlier one in the same place.
+    age: u64,
+}
+
+linear struct OpenDoor { door: Door, fd: Option<std.os.Fd> }
+
+/// Tokens below this are doors.
+const FIRST_CONN: u64 = 256
+
+/// The most that is read at once while a request has not started. Many visitors can wait there.
+const FIRST_READ: u64 = 4096
+
+const READ: u8 = 1
+const WRITE: u8 = 2
+
+/// Carries all traffic until `stopping` is set, and then for at most `grace_ms` more.
+priv fn carry(listen: Vec<str>, patience: Patience, stopping: std.sync.WaitFlag, grace_ms: u64) needs { Gate, Certificates, Hub, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poll) ?? ()
+    let conns = Vec.new_linear<Conn>()
+    defer Vec.drain_with<Conn>(move conns) { move c => close_conn(move c) }
+    let doors = Vec.new_linear<OpenDoor>()
+    defer Vec.drain_with<OpenDoor>(move doors) { move d => close_door(move d) }
+    let events: Vec<std.sys.PollEvent> = []
+    let next_sweep: u64 = 0
+    let end: Option<u64> = .None
+    while true {
+        let now = std.sys.Clock.now()
+        if now >= next_sweep {
+            next_sweep = now + 500_000_000
+            if stopping.is_set() && end.is_none() {
+                end = .Some(now + grace_ms * 1_000_000)
+                for i in 0..doors.len_linear() { shut_door(mut poll, mut doors[i]) }
+            }
+            if end.is_none() { set_doors(mut poll, mut doors, listen) }
+            let open: u64 = 0
+            for at in 0..conns.len_linear() {
+                if conns[at].client.fd.is_none() { continue }
+                let idle = conns[at].flow.stage == .Start && conns[at].flow.from_client.len() == 0 && waiting(conns[at]) == 0
+                if now >= conns[at].deadline || end.is_some() && idle { time_over(mut poll, mut conns[at], at, patience) } else { open += 1 }
+            }
+            if end is .Some(at) && (open == 0 || now >= at) { return }
+        }
+        let waits: u64 = 500_000_000
+        for at in 0..conns.len_linear() {
+            if conns[at].again { go_on(mut poll, mut conns[at], at, false, patience) }
+            if conns[at].again { waits = 0 }
+        }
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(waits))?
+        for e in events {
+            if e.token.raw < FIRST_CONN {
+                take_visitors(mut poll, mut conns, doors, e.token.raw, patience)
+                continue
+            }
+            let (age, at, from_service) = (e.token.raw >> 24, ((e.token.raw & 0xff_ffff) - FIRST_CONN) / 2, e.token.raw % 2 == 1)
+            // The connection of this event can be gone already.
+            if at >= conns.len_linear() || conns[at].age != age || conns[at].client.fd.is_none() { continue }
+            go_on(mut poll, mut conns[at], at, from_service, patience)
+        }
+    }
+}
+
+/// Opens the doors that are wanted, and closes the others.
+priv fn set_doors(mut poll: std.sys.Poller, mut doors: Vec<OpenDoor>, listen: Vec<str>) needs { Hub, std.sys.Net, std.sys.Poll } {
+    let wanted: Vec<Door> = []
+    let asked = Hub.doors()
+    for d in asked {
+        if d.address.len() > 0 { wanted.push(d.clone()) } else { for a in listen { wanted.push(Door { address: a.clone(), ..d.clone() }) } }
+    }
+    for i in 0..doors.len_linear() { if doors[i].fd.is_some() && !wanted.contains(doors[i].door) { shut_door(mut poll, mut doors[i]) } }
+    let shut: Vec<ShutDoor> = []
+    for w in wanted {
+        let open = false
+        for i in 0..doors.len_linear() { if doors[i].fd.is_some() && doors[i].door == w { open = true } }
+        if open { continue }
+        try { open_door(mut poll, mut doors, w)? } catch {
+            std.sys.IoError { kind, .. } => shut.push(ShutDoor { door: w.clone(), in_use: is_in_use(kind) }),
+            std.Malformed { .. } => shut.push(ShutDoor { door: w.clone(), in_use: false }),
+        }
+    }
+    Hub.set_shut(asked, shut)
+}
+
+priv fn open_door(mut poll: std.sys.Poller, mut doors: Vec<OpenDoor>, door: Door) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, std.Malformed } {
+    let address = std.sys.SocketAddr.parse_ip(door.address, door.port)?
+    let place = doors.len_linear()
+    for i in 0..doors.len_linear() { if doors[i].fd.is_none() { place = i } }
+    if place >= FIRST_CONN { fail std.Malformed { at: 0 } }
+    let fd = std.sys.Net.listen(address, std.sys.ListenOptions { backlog: 512, v6_only: if address.is_v6() { .Some(false) } else { .None } })?
+    if place == doors.len_linear() { doors.push_linear(OpenDoor { door: door.clone(), fd: .None }) }
+    doors[place].door = door.clone()
+    let old = std.mem.replace<Option<std.os.Fd>>(mut doors[place].fd, .Some(move fd))
+    if move old is .Some(was) { std.sys.Net.close_quiet(move was) }
+    if doors[place].fd is .Some(open) {
+        std.sys.Net.set_nonblocking(open, true)?
+        std.sys.Poll.register_fd(mut poll, open.borrow(), std.sys.Token { raw: place }, std.sys.Interest.of(.Readable))?
+    }
+}
+
+priv fn close_door(move d: OpenDoor) needs { std.sys.Net } {
+    let OpenDoor { fd, .. } = move d
+    if move fd is .Some(open) { std.sys.Net.close_quiet(move open) }
+}
+
+priv fn shut_door(mut poll: std.sys.Poller, mut d: OpenDoor) needs { std.sys.Net, std.sys.Poll } {
+    let old = std.mem.replace<Option<std.os.Fd>>(mut d.fd, .None)
+    if move old is .Some(fd) {
+        std.sys.Poll.deregister_fd(mut poll, fd.borrow()) ?? ()
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+/// Takes the visitors that wait at a door.
+priv fn take_visitors(mut poll: std.sys.Poller, mut conns: Vec<Conn>, doors: Vec<OpenDoor>, door: u64, patience: Patience) needs { Gate, Certificates, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if door >= doors.len_linear() { return }
+    for _ in 0..64 {
+        let .Some(listener) = doors[door].fd else { return }
+        let accepted = try std.sys.Net.accept_nonblocking(listener)
+        match move accepted {
+            .Err(e) => {
+                // Too many open files, for example. Waiting keeps this from using the whole processor.
+                if !(e.kind is .WouldBlock) { std.sys.Clock.sleep(std.time.millis(5)) }
+                return
+            }
+            .Ok(fd) => {
+                let .Some(at) = free_place(mut poll, mut conns, std.sys.Clock.now()) else {
+                    std.sys.Net.close_quiet(move fd)
+                    continue
+                }
+                conns[at].flow = Flow.new(doors[door].door.address, doors[door].door.port, doors[door].door.sealed)
+                conns[at].age = (conns[at].age + 1) & 0xff_ffff_ffff
+                conns[at].moved_at = std.sys.Clock.now()
+                conns[at].deadline = conns[at].moved_at + patience.start * 1_000_000
+                put_fd(mut conns[at].client, move fd)
+                go_on(mut poll, mut conns[at], at, false, patience)
+            }
+        }
+    }
+}
+
+/// How long an answer or a stream must be silent before a new visitor can take its place.
+const QUIET_NS: u64 = 60_000_000_000
+
+/// Which connections go first when all places are used, or `.None` for those that stay.
+priv fn worth(c: Conn, now: u64) -> Option<u64> {
+    match c.flow.stage {
+        .Start | .Open | .Last | .Gone => .Some(0),
+        .Connect => .Some(1),
+        .Passing if !(c.flow.request_body is .None) => .Some(1),
+        .Passing => if now - c.moved_at > QUIET_NS { .Some(2) } else { .None },
+        .Tunnel => if now - c.moved_at > QUIET_NS { .Some(3) } else { .None },
+    }
+}
+
+/// What the visitor has not taken yet.
+priv fn waiting(c: Conn) -> u64 { c.flow.to_client.len() + c.wire_out.len() }
+
+/// A place for a new connection. When all are used, one that waits for its visitor goes, and then
+/// the one that is silent for longest.
+priv fn free_place(mut poll: std.sys.Poller, mut conns: Vec<Conn>, now: u64) -> Option<u64> needs { std.sys.Net, std.sys.Poll } {
+    let oldest: Option<u64> = .None
+    let least: (u64, u64) = (0, 0)
+    for i in 0..conns.len_linear() {
+        if conns[i].client.fd.is_none() { return .Some(i) }
+        let .Some(rank) = worth(conns[i], now) else { continue }
+        let mine = (rank, if rank == 0 { conns[i].deadline } else { conns[i].moved_at })
+        if oldest.is_some() && (least.0 < mine.0 || least.0 == mine.0 && least.1 <= mine.1) { continue }
+        oldest = .Some(i)
+        least = mine
+    }
+    if conns.len_linear() < MAX_CONNECTIONS {
+        conns.push_linear(Conn { flow: Flow.new("", 0, false), lock: .Off, wire_in: std.bytes.Bytes.new(), wire_out: std.bytes.Bytes.new(), client: End { fd: .None }, service: End { fd: .None }, deadline: 0, age: 0 })
+        return .Some(conns.len_linear() - 1)
+    }
+    if oldest is .Some(o) { hang_up(mut poll, mut conns[o]) }
+    oldest
+}
+
+priv fn put_fd(mut end: End, move fd: std.os.Fd) needs { std.sys.Net } {
+    let old = std.mem.replace<Option<std.os.Fd>>(mut end.fd, .Some(move fd))
+    if move old is .Some(was) { std.sys.Net.close_quiet(move was) }
+    end.watched = 0
+    end.told = false
+}
+
+priv fn close_end(mut poll: std.sys.Poller, mut end: End) needs { std.sys.Net, std.sys.Poll } {
+    let old = std.mem.replace<Option<std.os.Fd>>(mut end.fd, .None)
+    if move old is .Some(fd) {
+        if end.watched != 0 { std.sys.Poll.deregister_fd(mut poll, fd.borrow()) ?? () }
+        std.sys.Net.close_quiet(move fd)
+    }
+    end.watched = 0
+    end.told = false
+}
+
+priv fn hang_up(mut poll: std.sys.Poller, mut c: Conn) needs { std.sys.Net, std.sys.Poll } {
+    close_end(mut poll, mut c.client)
+    close_end(mut poll, mut c.service)
+    c.connecting = false
+    c.again = false
+    drop_lock(std.mem.replace<Lock>(mut c.lock, .Off))
+    c.wire_in = std.bytes.Bytes.new()
+    c.wire_out = std.bytes.Bytes.new()
+    c.wire_ended = false
+    c.closed = false
+    // Frees the memory of the buffers.
+    c.flow = Flow.new("", 0, false)
+}
+
+priv fn close_conn(move c: Conn) needs { std.sys.Net } {
+    let Conn { client, service, lock, .. } = move c
+    drop_lock(move lock)
+    drop_end(move client)
+    drop_end(move service)
+}
+
+priv fn put_lock(mut c: Conn, move lock: Lock) { drop_lock(std.mem.replace<Lock>(mut c.lock, move lock)) }
+
+priv fn drop_lock(move lock: Lock) {
+    match move lock {
+        .Off => {}
+        .Starting { hs } => { let _ = hs.abort() }
+        .On { session } => session.abort(),
+    }
+}
+
+priv fn drop_end(move e: End) needs { std.sys.Net } {
+    let End { fd, .. } = move e
+    if move fd is .Some(open) { std.sys.Net.close_quiet(move open) }
+}
+
+/// What happens when a connection was silent for too long.
+priv fn time_over(mut poll: std.sys.Poller, mut c: Conn, at: u64, patience: Patience) needs { Gate, Certificates, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if c.flow.stage != .Connect {
+        hang_up(mut poll, mut c)
+        return
+    }
+    close_end(mut poll, mut c.service)
+    c.connecting = false
+    not_reached(mut c.flow)
+    // Each address of a service gets its own time.
+    c.deadline = std.sys.Clock.now() + patience.connect * 1_000_000
+    go_on(mut poll, mut c, at, false, patience)
+}
+
+/// Moves everything that can be moved without waiting, and then says what to wait for.
+priv fn go_on(mut poll: std.sys.Poller, mut c: Conn, at: u64, from_service: bool, patience: Patience) needs { Gate, Certificates, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let (tried, unread) = (c.flow.tried, waiting(c))
+    if c.connecting {
+        // An event of the visitor says nothing about the connection that is being made.
+        if from_service { finish_connect(mut poll, mut c) }
+        if c.connecting {
+            watch_conn(mut poll, mut c, at)
+            return
+        }
+    }
+    let before = c.flow.stage
+    let moved: u64 = 0
+    // A few rounds, so that one fast connection cannot keep the others waiting.
+    c.again = true
+    for _ in 0..8 {
+        let n = move_bytes(mut poll, mut c)
+        if n == 0 {
+            c.again = false
+            break
+        }
+        moved += n
+    }
+    if c.flow.stage == .Gone {
+        hang_up(mut poll, mut c)
+        return
+    }
+    if moved > 0 { c.moved_at = std.sys.Clock.now() }
+    if moved > 0 || c.flow.stage != before || c.flow.tried != tried {
+        let ms = match c.flow.stage {
+            .Start => if c.flow.from_client.len() == 0 { patience.between } else { patience.start },
+            .Connect => patience.connect,
+            // Nobody may be there any more.
+            .Passing if c.flow.client_ended => patience.between,
+            .Passing if !(c.flow.request_body is .None) && c.flow.to_service.len() == 0 => patience.upload,
+            .Passing | .Tunnel => patience.silent,
+            .Open => patience.start,
+            .Last if waiting(c) > 0 => patience.start,
+            .Last | .Gone => patience.last,
+        }
+        let deadline = std.sys.Clock.now() + ms * 1_000_000
+        // Sending a start slowly does not give more time.
+        if !(before == .Start && c.flow.stage == .Start && c.flow.from_client.len() > 0 && c.deadline < deadline) && !(before == c.flow.stage && (before == .Last && waiting(c) >= unread || before == .Open)) { c.deadline = deadline }
+    }
+    watch_conn(mut poll, mut c, at)
+}
+
+/// Does one round of reading, deciding and sending. Returns how much happened.
+priv fn move_bytes(mut poll: std.sys.Poller, mut c: Conn) -> u64 needs { Gate, Certificates, std.sys.Net, std.sys.Poll } {
+    let done: u64 = 0
+    if c.lock is .Off {
+        if c.flow.client_ended {} else if c.flow.stage == .Last {
+            // What still comes is thrown away, so that the end of the answer is not lost.
+            let rest = std.bytes.Bytes.new()
+            done += read_end(c.client, mut rest, ROOM, mut c.flow.client_ended)
+        } else if c.flow.from_client.len() <= ROOM {
+            done += read_end(c.client, mut c.flow.from_client, if c.flow.stage == .Start { FIRST_READ } else { ROOM }, mut c.flow.client_ended)
+        }
+    } else {
+        if !c.wire_ended && c.wire_in.len() <= ROOM { done += read_end(c.client, mut c.wire_in, if c.flow.stage == .Start { FIRST_READ } else { ROOM }, mut c.wire_ended) }
+        done += open_data(mut c)
+    }
+    if c.service.fd.is_some() && !c.flow.service_ended && c.flow.from_service.len() <= ROOM { done += read_end(c.service, mut c.flow.from_service, ROOM, mut c.flow.service_ended) }
+    // The visitor left in the middle of its request. After a whole one, it can still wait for the answer.
+    if c.flow.client_ended && c.flow.from_client.len() == 0 && !(c.flow.request_body is .None) && (c.flow.stage == .Passing || c.flow.stage == .Connect) { c.flow.stage = .Gone }
+    advance(mut c.flow)
+    if c.flow.release {
+        c.flow.release = false
+        close_end(mut poll, mut c.service)
+    }
+    if c.flow.stage == .Open && c.lock is .Off {
+        start_lock(mut c)
+        done += 1
+    }
+    if c.flow.stage == .Connect && c.service.fd.is_none() {
+        start_connect(mut c)
+        done += 1
+        if c.connecting { return 0 }
+    }
+    done += send_end(c.service, mut c.flow.to_service, mut c.flow.service_ended)
+    let gone = false
+    if c.lock is .Off && c.wire_out.len() == 0 {
+        done += send_end(c.client, mut c.flow.to_client, mut gone)
+    } else {
+        seal_data(mut c)
+        done += send_end(c.client, mut c.wire_out, mut gone)
+    }
+    if gone { c.flow.stage = .Gone }
+    pass_ends(mut c)
+    done
+}
+
+/// Starts to open the encryption, when there is a certificate for the name.
+priv fn start_lock(mut c: Conn) needs { Gate, Certificates } {
+    if move Certificates.open_for(c.flow.name) is .Some(hs) {
+        put_lock(mut c, .Starting { hs: move hs })
+        c.wire_in.push_bytes(c.flow.from_client)
+        c.flow.from_client.clear()
+    } else {
+        not_opened(mut c.flow)
+    }
+}
+
+/// Opens what arrived. Returns how much happened.
+priv fn open_data(mut c: Conn) -> u64 {
+    let done: u64 = 0
+    match std.mem.replace<Lock>(mut c.lock, .Off) {
+        .Off => {}
+        .Starting { hs } => {
+            let before = c.wire_in.len()
+            let stepped = try hs.step(mut c.wire_in, mut c.wire_out)
+            match move stepped {
+                .Ok(progress) => match move progress {
+                    .NeedMore { hs: next } => {
+                        put_lock(mut c, .Starting { hs: move next })
+                        if c.wire_ended { c.flow.stage = .Gone }
+                    }
+                    .Established { session, .. } => {
+                        put_lock(mut c, .On { session: move session })
+                        opened_flow(mut c.flow)
+                        done += 1
+                    }
+                },
+                // `wire_out` says what was wrong.
+                .Err(_) => c.flow.stage = .Last,
+            }
+            done += before - c.wire_in.len()
+        }
+        .On { session } => {
+            let good = true
+            while good && !c.flow.client_ended && c.flow.from_client.len() <= ROOM {
+                let got = try session.open(mut c.wire_in, mut c.flow.from_client, mut c.wire_out)
+                match got {
+                    .Ok(.NeedMore) => {
+                        if c.wire_ended { c.flow.client_ended = true }
+                        break
+                    }
+                    .Ok(.PeerClosed) => c.flow.client_ended = true,
+                    .Ok(_) => done += 1,
+                    .Err(_) => good = false,
+                }
+            }
+            if c.flow.stage == .Last { c.flow.from_client.clear() }
+            if good { put_lock(mut c, .On { session: move session }) } else {
+                session.abort()
+                c.flow.stage = .Gone
+            }
+        }
+    }
+    done
+}
+
+/// Encrypts what waits for the visitor.
+priv fn seal_data(mut c: Conn) {
+    match std.mem.replace<Lock>(mut c.lock, .Off) {
+        .Off => {}
+        .Starting { hs } => put_lock(mut c, .Starting { hs: move hs }),
+        .On { session } => {
+            let n = c.flow.to_client.len()
+            if n > 0 && c.wire_out.len() <= ROOM {
+                c.wire_out.reserve(tls.sealed_len(n))
+                if session.seal(c.flow.to_client, mut c.wire_out).is_err() { c.flow.stage = .Gone }
+                c.flow.to_client.clear()
+            }
+            let last = c.flow.stage == .Last || c.flow.stage == .Tunnel && c.flow.service_ended && c.flow.from_service.len() == 0
+            if last && !c.closed && c.flow.to_client.len() == 0 {
+                c.closed = true
+                session.close_notify_in_place(mut c.wire_out)
+            }
+            put_lock(mut c, .On { session: move session })
+        }
+    }
+}
+
+/// Tells each side when the other one will send nothing more.
+priv fn pass_ends(mut c: Conn) needs { std.sys.Net } {
+    let sent = c.flow.to_client.len() == 0 && c.wire_out.len() == 0
+    if c.flow.stage == .Last && sent {
+        if c.flow.client_ended { c.flow.stage = .Gone } else { tell_end(mut c.client) }
+    }
+    if c.flow.stage != .Tunnel { return }
+    if c.flow.client_ended && c.flow.from_client.len() == 0 && c.flow.to_service.len() == 0 { tell_end(mut c.service) }
+    if c.flow.service_ended && c.flow.from_service.len() == 0 && sent { tell_end(mut c.client) }
+    if c.client.told && c.service.told { c.flow.stage = .Gone }
+}
+
+priv fn tell_end(mut end: End) needs { std.sys.Net } {
+    if end.told { return }
+    if end.fd is .Some(fd) { std.sys.Net.shutdown_write(fd) ?? () }
+    end.told = true
+}
+
+priv fn start_connect(mut c: Conn) needs { Gate, std.sys.Net } {
+    let started = try std.sys.Net.connect_start(c.flow.targets[c.flow.tried])
+    match move started {
+        .Ok(s) => match move s {
+            .Connected { fd } => {
+                put_fd(mut c.service, move fd)
+                reached(mut c.flow)
+            }
+            .InProgress { fd } => {
+                put_fd(mut c.service, move fd)
+                c.connecting = true
+            }
+        },
+        .Err(_) => not_reached(mut c.flow),
+    }
+}
+
+priv fn finish_connect(mut poll: std.sys.Poller, mut c: Conn) needs { Gate, std.sys.Net, std.sys.Poll } {
+    let failed = false
+    if c.service.fd is .Some(fd) {
+        try { std.sys.Net.connect_finish(fd)? } catch { std.sys.IoError { kind, .. } => {
+            if kind is .WouldBlock { return }
+            failed = true
+        } }
+    }
+    c.connecting = false
+    if failed {
+        close_end(mut poll, mut c.service)
+        not_reached(mut c.flow)
+    } else {
+        reached(mut c.flow)
+    }
+}
+
+/// Reads what is there. A broken connection counts as one that ended.
+priv fn read_end(end: End, mut into: std.bytes.Bytes, max: u64, mut ended: bool) -> u64 needs { std.sys.Net } {
+    let .Some(fd) = end.fd else { return 0 }
+    let n = std.sys.Net.recv_upto(fd, mut into, max) catch { std.sys.IoError { kind, .. } => {
+        if kind is .WouldBlock { return 0 }
+        0
+    } }
+    if n == 0 { ended = true }
+    n + 1
+}
+
+priv fn send_end(end: End, mut from: std.bytes.Bytes, mut broken: bool) -> u64 needs { std.sys.Net } {
+    if from.len() == 0 { return 0 }
+    let .Some(fd) = end.fd else { return 0 }
+    let n = std.sys.Net.send_from(fd, from, 0) catch { std.sys.IoError { kind, .. } => {
+        if !(kind is .WouldBlock) {
+            broken = true
+            from.clear()
+        }
+        return 0
+    } }
+    from.consume(n)
+    n
+}
+
+/// Asks to be told only about what can move. Otherwise the system would report the same thing again
+/// and again.
+priv fn watch_conn(mut poll: std.sys.Poller, mut c: Conn, at: u64) needs { std.sys.Net, std.sys.Poll } {
+    let tag = (c.age << 24) | (FIRST_CONN + at * 2)
+    let client: u8 = 0
+    let service: u8 = 0
+    let ended = if c.lock is .Off { c.flow.client_ended } else { c.wire_ended || c.flow.client_ended }
+    if !ended && !c.connecting && c.wire_in.len() <= ROOM && (c.flow.from_client.len() <= ROOM || c.flow.stage == .Last) { client = client | READ }
+    if c.flow.to_client.len() + c.wire_out.len() > 0 { client = client | WRITE }
+    if c.connecting {
+        service = WRITE
+    } else {
+        if !c.flow.service_ended && c.flow.from_service.len() <= ROOM { service = service | READ }
+        if c.flow.to_service.len() > 0 { service = service | WRITE }
+    }
+    let good = watch_end(mut poll, mut c.client, tag, client) && watch_end(mut poll, mut c.service, tag + 1, service)
+    if !good { hang_up(mut poll, mut c) }
+}
+
+priv fn watch_end(mut poll: std.sys.Poller, mut end: End, tag: u64, want: u8) -> bool needs { std.sys.Poll } {
+    if end.watched == want { return true }
+    let .Some(fd) = end.fd else { return true }
+    let interest = std.sys.Interest.empty()
+    if want & READ != 0 { interest = interest.with(.Readable) }
+    if want & WRITE != 0 { interest = interest.with(.Writable) }
+    let done = if want == 0 {
+        try std.sys.Poll.deregister_fd(mut poll, fd.borrow())
+    } else if end.watched == 0 {
+        try std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: tag }, interest)
+    } else {
+        try std.sys.Poll.modify_fd(mut poll, fd.borrow(), std.sys.Token { raw: tag }, interest)
+    }
+    end.watched = want
+    done.is_ok()
+}
+
+priv fn is_in_use(kind: std.sys.IoKind) -> bool {
+    if kind is .Other { code } { code == std.os.EADDRINUSE } else { false }
+}

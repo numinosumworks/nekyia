@@ -1,0 +1,53 @@
+name: traffic
+
+on:
+  pull_request:
+    paths: [src/**, tools/traffic-test.py, .github/workflows/traffic.yml, package.lock]
+
+permissions:
+  contents: read
+
+# A run takes an hour, so it finishes before the newest commit gets its turn.
+concurrency:
+  group: traffic-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  traffic:
+    name: traffic (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            sha256: 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            sha256: 5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Blood
+        env:
+          BLOOD_VERSION: 0.0.26
+          ARCH: ${{ matrix.arch }}
+          SHA256: ${{ matrix.sha256 }}
+        run: |
+          archive="$RUNNER_TEMP/blood.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/blood-$BLOOD_VERSION-linux-$ARCH.tar.gz"
+          echo "$SHA256  $archive" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/blood"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - name: Show versions
+        run: |
+          uname -m
+          blood --version
+          clang --version
+      - run: blood build nekyia.main -o target/nekyia
+      - name: Pass 10 GB in both directions, and hold a WebSocket for an hour
+        run: python3 tools/traffic-test.py target/nekyia 10 3600

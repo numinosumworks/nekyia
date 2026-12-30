@@ -1,0 +1,29 @@
+namespace nekyia
+
+/// One thing the owner allows: names on a port, for one kind of traffic.
+@derive(std.Eq, std.Json)
+pub struct Allowed { host: str, port: u16, protocol: Protocol }
+
+/// The part of `host` that the owner allows on this port, as names. Nothing else in Nekyia decides
+/// what is inside the boundary.
+priv fn allowed_names(boundary: Vec<Allowed>, host: str, port: u16, protocol: Protocol) -> Vec<str> {
+    let names: Vec<str> = []
+    for a in boundary {
+        if a.port != port || a.protocol != protocol { continue }
+        if common_names(a.host, host) is .Some(name) && !names.contains(name) { names.push(name.clone()) }
+    }
+    names
+}
+
+/// The boundary in the owner's `Gateway`. A listener that Nekyia cannot serve allows nothing.
+priv fn boundary_of(gateways: Vec<Gateway>) -> Vec<Allowed> {
+    let found: Vec<Allowed> = []
+    for g in gateways {
+        for l in g.listeners {
+            let .Some(protocol) = l.protocol else { continue }
+            if protocol == .Tls && !l.passthrough { continue }
+            found.push(Allowed { host: l.host.clone(), port: l.port, protocol })
+        }
+    }
+    found
+}

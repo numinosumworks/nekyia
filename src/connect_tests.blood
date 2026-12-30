@@ -1,0 +1,71 @@
+namespace nekyia
+
+const CA: str = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----"
+/// The same in Base64.
+const CA_CODED: str = "LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCkFBQUEKLS0tLS1FTkQgQ0VSVElGSUNBVEUtLS0tLQ=="
+
+/// A configuration as kubectl writes it, with two clusters. `cluster` and `user` are the parts of the
+/// one in use.
+fn kube_config(cluster: str, user: str) -> str {
+    "apiVersion: v1\nkind: Config\ncurrent-context: home\ncontexts:\n- name: other\n  context: {cluster: other, user: other}\n- name: home\n  context: {cluster: rubedo, user: nekyia}\nclusters:\n- name: other\n  cluster: {server: 'https://other:1', certificate-authority-data: AAAA}\n- name: rubedo\n  cluster: {$cluster}\nusers:\n- name: other\n  user: {token: wrong}\n- name: nekyia\n  user: {$user}\n"
+}
+
+fn refusal_of(text: str) -> str needs { std.sys.Fs } {
+    try {
+        let _ = access_in(text, "/k")?
+        ""
+    } catch { Unfit { why, .. } => why.clone() }
+}
+
+test "connect reads the cluster in use from a configuration of kubectl" {
+    provide { std.sys.MemFs } {
+        let want = ClusterAccess { server: "https://192.168.1.9:6443", ca: CA, token: "secret-token", is_given: true }
+        assert access_in(kube_config("server: 'https://192.168.1.9:6443', certificate-authority-data: $CA_CODED", "token: secret-token"), "/k")? == want
+        std.sys.Fs.make_dir_all("/k")?
+        std.sys.write_text("/k/ca.crt", CA)?
+        for file in ["ca.crt", "/k/ca.crt"] { assert access_in(kube_config("server: 'https://192.168.1.9:6443/', certificate-authority: $file", "token: secret-token"), "/k")? == want }
+    }
+}
+
+test "a configuration that is not safe or not complete is refused, and no reason shows the token" {
+    provide { std.sys.MemFs } {
+        let good = "server: 'https://a:6443', certificate-authority-data: $CA_CODED"
+        assert refusal_of(kube_config(good, "token: secret-token")) == ""
+        for (cluster, user, why) in [
+            (good.clone(), "client-certificate-data: secret-token", "no token"),
+            ("server: 'https://a:6443', insecure-skip-tls-verify: true", "token: secret-token", "authority"),
+            ("server: 'https://a:6443', certificate-authority-data: '%%'", "token: secret-token", "damaged"),
+            ("server: 'https://a:6443', certificate-authority: missing", "token: secret-token", "cannot be read"),
+            ("server: 'http://a:6443', certificate-authority-data: $CA_CODED", "token: secret-token", "https://"),
+            ("server: 'https://a:6443/path', certificate-authority-data: $CA_CODED", "token: secret-token", "https://"),
+        ] {
+            let said = refusal_of(kube_config(cluster, user))
+            assert said.contains(why) && !said.contains("secret-token")
+        }
+        for text in ["", "a: [", "token: secret-token\n  x", kube_config(good, "token: secret-token").replace("current-context: home", "current-context: nowhere"), kube_config(good, "token: secret-token").replace("current-context: home\n", "")] {
+            let said = refusal_of(text)
+            assert said != "" && !said.contains("secret-token")
+        }
+    }
+}
+
+test "uninstall leaves the account alone that came with a configuration, and forgets its token" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, Machine([]) } {
+        installed("0.1.0")?
+        std.sys.write_text("$DATA/$CLUSTER_FILE", std.json.encode(ClusterAccess { server: "https://192.168.1.9:6443", ca: CA, token: "secret-token", is_given: true }))?
+        let answer = twice() { c => try uninstall_service(false, c) }?
+        assert answer.changed && !calls().contains("kubectl") && !std.sys.Fs.exists("$DATA/$CLUSTER_FILE")?
+    }
+}
+
+test "connect reads only real files, and no more than 1 MB of one" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/k/folder")?
+        std.sys.write_text("/k/large", std.text.join(Vec.filled<str>(MAX_ROUTE_FILE + 1, "a"), ""))?
+        for file in ["/k/folder", "/k/large", "/k/missing"] {
+            let text: Option<str> = try read_regular(file)
+            assert text.is_none()
+        }
+        assert refusal_of(kube_config("server: 'https://a:6443', certificate-authority: large", "token: secret-token")).contains("cannot be read")
+    }
+}

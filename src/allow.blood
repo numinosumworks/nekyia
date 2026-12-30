@@ -1,0 +1,98 @@
+namespace nekyia
+
+/// What the boundary would be, and what that does to the traffic.
+fn plan_boundary(place: Place, action: str, target: str, listeners: Vec<Listener>, before: Vec<Listener>, notes: Vec<str>) -> Plan needs { Keeper } {
+    let known = Keeper.known()
+    let id = known.gateway_id()
+    let changed = boundary_text(id, listeners) != boundary_text(id, before)
+    let gateway = Gateway { meta: Meta { id: id.clone() }, class: "nekyia", listeners: listeners.clone() }
+    let boundary = boundary_of([gateway.clone()])
+    let worlds = known.worlds.clone()
+    worlds[0].gateways = [move gateway]
+    let lines = notes.clone()
+    lines.append_move(served_lines(known.table, build_table(boundary, worlds)))
+    Plan {
+        effects: Effects { action: action.clone(), target: target.clone(), lines: if changed { lines } else { [] } },
+        writes: [FileWrite { path: "${place.folders.data}/gateway.yaml", text: .Some(boundary_text(id, listeners)) }],
+    }
+}
+
+/// The listeners in the owner's file. Fails when Nekyia did not write it in its own form, because
+/// writing it again would lose something.
+fn own_listeners() -> Vec<Listener> needs { Keeper } fails { Refused } {
+    let known = Keeper.known()
+    if known.boundary_fault != "" { fail by_hand("gateway.yaml is damaged") }
+    let gateways = known.worlds[0].gateways.clone()
+    if gateways.is_empty() { return [] }
+    if gateways.len() > 1 { fail by_hand("gateway.yaml has more than one Gateway") }
+    for l in gateways[0].listeners {
+        let .Some(p) = l.protocol else { fail by_hand("gateway.yaml has a listener with a protocol that Nekyia does not know") }
+        if !l.certificates.is_empty() || !l.kinds.is_empty() || l.passthrough != (p == .Tls) || l.from != .All { fail by_hand("gateway.yaml has settings that this command would lose") }
+    }
+    gateways[0].listeners.clone()
+}
+
+fn by_hand(cause: str) -> Refused { Refused { code: "BOUNDARY_BY_HAND", cause: "$cause, so nothing was changed", next: [Step { action: "change gateway.yaml in the data folder by hand", needs: "owner" }] } }
+
+fn boundary_text(id: Id, listeners: Vec<Listener>) -> str {
+    let out: str = "# The boundary: Nekyia serves only these names and ports.\n# Written by sudo nekyia allow, disallow and https. Comments are lost then.\napiVersion: $GATEWAY_GROUP/v1\nkind: Gateway\nmetadata: {name: \"${id.name}\", namespace: \"${id.space}\"}\nspec:\n  gatewayClassName: nekyia\n  listeners:${if listeners.is_empty() { " []" } else { "" }}\n"
+    for l in listeners {
+        let .Some(protocol) = l.protocol else { continue }
+        let kind: str = match protocol { .Http => "HTTP", .Https => "HTTPS", .Tls => "TLS" }
+        out.push("  - {name: \"${l.name}\", port: ${l.port}, protocol: $kind, ${if l.host == "" { "" } else { "hostname: \"${l.host}\", " }}${if protocol == .Tls { "tls: {mode: Passthrough}, " } else { "" }}allowedRoutes: {namespaces: {from: All}}}\n")
+    }
+    out
+}
+
+fn new_listener(protocol: Protocol, host: str, port: u16) -> Listener {
+    let kind: str = match protocol { .Http => "http", .Https => "https", .Tls => "tls" }
+    Listener { name: "$kind-${slug(host, "")}", host: host.clone(), port, protocol: .Some(protocol), passthrough: protocol == .Tls, from: .All }
+}
+
+fn add_listener(mut all: Vec<Listener>, move l: Listener) {
+    if !all.any({ o => o.host == l.host && o.port == l.port && o.protocol == l.protocol }) { all.push(l) }
+}
+
+fn plan_allow(place: Place, name: str) -> Plan needs { Keeper } fails { Refused } {
+    let before = own_listeners()?
+    let after = before.clone()
+    add_listener(mut after, new_listener(.Http, name, place.ports.http))
+    add_listener(mut after, new_listener(.Tls, name, place.ports.https))
+    let https = before.any { l => l.protocol == .Some(.Https) }
+    if https { add_listener(mut after, new_listener(.Https, name, place.ports.https)) }
+    let plan = plan_boundary(place, "allow", name, after, before, ["Agents may serve $name on port ${place.ports.http}, and pass on its encrypted traffic on port ${place.ports.https}${if https { ". Nekyia may also open HTTPS for it" } else { "" }}"])
+    if !name.contains(".") || name.starts_with("*.") && !name[2..].contains(".") { plan.warnings.push("This is a whole top level of names, which is more than one home needs") }
+    plan
+}
+
+fn plan_disallow(place: Place, name: str) -> Plan needs { Keeper } fails { Refused } {
+    let before = own_listeners()?
+    let after = before.filter { l => l.host != name }
+    if after.len() == before.len() {
+        let names: Vec<str> = []
+        for l in before { if !names.contains(l.host) { names.push(l.host.clone()) } }
+        fail Refused { code: "NAME_NOT_ALLOWED", cause: "$name is not one of the allowed names: ${std.text.join(names, ", ")}", next: [Step { action: "status", needs: "read" }] }
+    }
+    plan_boundary(place, "disallow", name, after, before, ["Nothing serves $name any more, unless another allowed name covers it"])
+}
+
+const HTTPS_WARNINGS: [str; 2] = [
+    "Blood's encryption is not audited. Use it only on the home network, and never forward port 443 of the router to this server",
+    "It speaks only TLS 1.3, so some older devices cannot connect",
+]
+
+fn plan_https(place: Place, on: bool, certificates: Vec<CertificateInfo>) -> Plan needs { Keeper, std.sys.Fs } fails { Refused } {
+    let before = own_listeners()?
+    let after = before.filter { l => l.protocol != .Some(.Https) }
+    if !on { return plan_boundary(place, "https", "off", after, before, ["Nekyia opens no encrypted traffic any more"]) }
+    if on_the_internet() { fail Refused { code: "HTTPS_NOT_SAFE", cause: "This server has a public address, and Blood's encryption is not audited", next: [Step { action: "use Nekyia on a server at home, or let the service encrypt by itself", needs: "owner" }] } }
+    let names: Vec<str> = []
+    for l in before { if l.host != "" && !names.contains(l.host) { names.push(l.host.clone()) } }
+    if names.is_empty() { fail Refused { code: "NAME_NOT_ALLOWED", cause: "No name is allowed yet", next: [Step { action: "sudo nekyia allow NAME", needs: "owner" }] } }
+    after = before.clone()
+    for n in names { add_listener(mut after, new_listener(.Https, n, place.ports.https)) }
+    let plan = plan_boundary(place, "https", "on", after, before, ["Nekyia opens HTTPS on port ${place.ports.https} for ${std.text.join(names, ", ")}"])
+    for w in HTTPS_WARNINGS { plan.warnings.push(w.clone()) }
+    for n in names { if !certificates.any({ c => c.names.any { m => common_names(m, n).is_some() } }) { plan.warnings.push("There is no certificate for $n in ${place.folders.certificates} yet") } }
+    plan
+}

@@ -1,0 +1,134 @@
+namespace nekyia
+
+/// One kind of object that Nekyia reads from a cluster.
+@derive(std.Eq)
+struct ClusterKind { base: str, plural: str, version: str, kind: str, reports: bool }
+
+/// Everything the account in the cluster may read. It may write the status where `reports` is set.
+fn cluster_kinds() -> Vec<ClusterKind> {
+    let gateway = "gateway.networking.k8s.io/v1"
+    [
+        ClusterKind { base: "/apis/$gateway", plural: "gatewayclasses", version: gateway.clone(), kind: "GatewayClass", reports: true },
+        ClusterKind { base: "/apis/$gateway", plural: "gateways", version: gateway.clone(), kind: "Gateway", reports: true },
+        ClusterKind { base: "/apis/$gateway", plural: "httproutes", version: gateway.clone(), kind: "HTTPRoute", reports: true },
+        ClusterKind { base: "/apis/$gateway", plural: "tlsroutes", version: gateway.clone(), kind: "TLSRoute", reports: true },
+        ClusterKind { base: "/apis/$gateway", plural: "referencegrants", version: gateway.clone(), kind: "ReferenceGrant", reports: false },
+        ClusterKind { base: "/api/v1", plural: "services", version: "v1", kind: "Service", reports: false },
+        ClusterKind { base: "/api/v1", plural: "namespaces", version: "v1", kind: "Namespace", reports: false },
+        ClusterKind { base: "/apis/discovery.k8s.io/v1", plural: "endpointslices", version: "discovery.k8s.io/v1", kind: "EndpointSlice", reports: false },
+    ]
+}
+
+/// The objects of one kind, with only what Nekyia needs of them.
+@derive(std.Eq, std.Json)
+pub struct ClusterList { kind: str, text: str }
+
+/// An object whose status Nekyia reports.
+@derive(std.Eq)
+pub struct ClusterItem {
+    kind: str,
+    id: Id,
+    /// Its place in the interface of the cluster.
+    path: str,
+    /// Changes with every write, so that two programs cannot overwrite each other.
+    version: str,
+    generation: u64,
+    /// As JSON.
+    status: str,
+}
+
+/// What was read from a cluster.
+pub struct Cluster { lists: Vec<ClusterList> = [], items: Vec<ClusterItem> = [] }
+
+@derive(std.Json)
+struct ClusterMeta {
+    name: str,
+    @std.Json(rename: "namespace", omit_empty)
+    space: str = "",
+    generation: u64 = 0,
+    @std.Json(omit_empty)
+    creationTimestamp: str = "",
+}
+
+/// Adds one list as the cluster gives it. Annotations can hold secrets, so they are left out, and so
+/// is everything that changes without a meaning for Nekyia.
+fn add_list(mut c: Cluster, body: [u8]) fails { std.json.Bad } {
+    let root = std.json.Cursor.new(body)
+    let given = root.field("kind")?.as_str()?
+    let .Some(k) = cluster_kinds().find { k => "${k.kind}List" == given } else { fail std.json.Bad { at: 0, expected: "a list that Nekyia reads", found: .Str } }
+    let objects: Vec<str> = []
+    if root.opt_field("items")? is .Some(found) {
+        let items = found
+        while items.next_elem()? is .Some(one) {
+            let meta = one.field("metadata")?
+            let kept = meta.decode<ClusterMeta>()?
+            let parts: Vec<str> = []
+            let head = std.json.encode(kept)
+            let labels: str = if meta.opt_field("labels")? is .Some(l) { ",\"labels\":${text_of_json(l.raw()?)}" } else { "" }
+            parts.push("\"metadata\":${head[..head.len() - 1]}$labels}")
+            for key in ["spec", "ports", "endpoints"] {
+                if one.opt_field(key)? is .Some(part) { parts.push("\"$key\":${text_of_json(part.raw()?)}") }
+            }
+            objects.push("{${std.text.join(parts, ",")}}")
+            // A name becomes a part of an address, so it must be a name.
+            if !k.reports || !is_object_name(kept.name) || kept.space != "" && !is_object_name(kept.space) { continue }
+            let path = if kept.space == "" { "${k.path()}/${kept.name}" } else { "${k.base}/namespaces/${kept.space}/${k.plural}/${kept.name}" }
+            let status: str = if one.opt_field("status")? is .Some(s) { text_of_json(s.raw()?) } else { "{}" }
+            c.items.push(ClusterItem { kind: k.kind.clone(), id: Id { space: if kept.space == "" { "default" } else { kept.space.clone() }, name: kept.name.clone() }, path, version: meta.str_or("resourceVersion", "")?, generation: kept.generation, status })
+        }
+    }
+    c.lists.push(ClusterList { kind: k.kind.clone(), text: "{\"apiVersion\":\"${k.version}\",\"kind\":\"$given\",\"items\":[${std.text.join(objects, ",")}]}" })
+}
+
+fn ClusterKind.path(k: ClusterKind) -> str { "${k.base}/${k.plural}" }
+
+fn text_of_json(raw: [u8]) -> str { std.text.from_utf8_lossy(raw) }
+
+/// The objects in the lists. `given` are the addresses of Gateways, when each has its own.
+fn cluster_world(lists: Vec<ClusterList>, given: Vec<(Id, str)>) -> World fails { Damaged } {
+    let world = World { source: .Cluster }
+    for l in lists { read_objects(mut world, l.text)? }
+    let gateways: Vec<Gateway> = []
+    for g in world.gateways {
+        let mine = g.clone()
+        // Whoever can change the cluster must not choose at which address of the server Nekyia listens.
+        if !mine.addresses.is_empty() { mine.listeners = [] }
+        mine.addresses = []
+        if given.find({ a => a.0 == g.meta.id }) is .Some(a) { mine.addresses.push(a.1.clone()) }
+        gateways.push(mine)
+    }
+    world.gateways = gateways
+    world
+}
+
+/// Gives each Gateway of Nekyia an address from `pool`, and leaves it there as long as it exists.
+fn give_addresses(before: Vec<(Id, str)>, pool: Vec<str>, world: World) -> Vec<(Id, str)> {
+    let own = world.gateways.filter { g => is_own(world, g) }
+    let given = before.filter { b => pool.contains(b.1) && own.any({ g => g.meta.id == b.0 }) }
+    for g in own {
+        if given.any({ a => a.0 == g.meta.id }) { continue }
+        for address in pool {
+            if given.any({ a => a.1 == address }) { continue }
+            given.push((g.meta.id.clone(), address.clone()))
+            break
+        }
+    }
+    given
+}
+
+@derive(std.Json)
+struct SavedCluster { v: u64, sum: str, lists: Vec<ClusterList> }
+
+/// Saves the lists for the next start.
+fn save_cluster(folders: Folders, lists: Vec<ClusterList>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let saved = SavedCluster { v: 1, sum: sha256_hex(std.json.encode(lists)), lists: lists.clone() }
+    std.sys.Fs.write_atomic("${folders.data}/saved/cluster.json", std.bytes.of_str(std.json.encode(saved)))?
+}
+
+/// The lists from the last run. A damaged copy counts as none, and is read from the cluster again.
+fn read_cluster(folders: Folders) -> Vec<ClusterList> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("${folders.data}/saved/cluster.json") catch { std.sys.IoError { .. } | std.Malformed { .. } => return [] }
+    let saved = std.json.decode<SavedCluster>(text) catch { std.json.Bad { .. } => return [] }
+    if saved.sum != sha256_hex(std.json.encode(saved.lists)) { return [] }
+    saved.lists.clone()
+}

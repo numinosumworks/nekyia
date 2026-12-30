@@ -1,0 +1,125 @@
+namespace nekyia
+
+/// An object's namespace and name.
+@derive(std.Eq, std.Json, std.Ord, std.Show)
+pub struct Id { space: str, name: str }
+
+@derive(Copy, std.Eq, std.Json, std.Show)
+pub enum Protocol { Http, Https, Tls }
+
+/// Which namespaces may attach routes to a listener.
+@derive(std.Eq)
+pub enum From { Same, All, Labels(Vec<Label>), None }
+
+@derive(std.Eq)
+pub struct Label { key: str, value: str }
+
+/// A reference to another object. An empty namespace means the namespace of the object it is in.
+@derive(std.Eq)
+pub struct Ref { group: str, kind: str, space: str, name: str }
+
+@derive(std.Eq)
+pub struct Listener {
+    name: str,
+    /// Empty for every name.
+    host: str,
+    port: u16,
+    /// `.None` for a protocol that Nekyia does not know.
+    protocol: Option<Protocol>,
+    /// Encrypted traffic is passed on unopened.
+    passthrough: bool = false,
+    certificates: Vec<Ref> = [],
+    from: From = .Same,
+    /// The kinds of routes the owner of the listener asked for. Empty for the usual ones.
+    kinds: Vec<Ref> = [],
+}
+
+/// What every object in the cluster has.
+@derive(std.Eq)
+pub struct Meta { id: Id, created: str = "", generation: u64 = 0, labels: Vec<Label> = [] }
+
+@derive(std.Eq)
+pub struct Gateway { meta: Meta, class: str, addresses: Vec<str> = [], listeners: Vec<Listener> }
+
+/// Where a route wants to be attached.
+@derive(std.Eq)
+pub struct Parent { ref: Ref, section: str = "", port: Option<u16> = .None }
+
+pub struct Header {
+    name: str,
+    value: str,
+    /// The value of a service that sends something else than UTF-8, to pass it on as it is.
+    raw: Vec<u8> = [],
+}
+
+pub struct Match {
+    exact: bool = false,
+    path: str = "/",
+    method: str = "",
+    headers: Vec<Header> = [],
+    query: Vec<Header> = [],
+}
+
+/// Changes to the headers of a request or an answer.
+pub struct HeaderChange { set: Vec<Header> = [], add: Vec<Header> = [], remove: Vec<str> = [] }
+
+pub struct Redirect {
+    scheme: str = "",
+    host: str = "",
+    port: Option<u16> = .None,
+    status: u16 = 302,
+    /// The new path, or the new start of the path when `prefix` is set.
+    path: Option<str> = .None,
+    prefix: bool = false,
+}
+
+pub struct Backend { ref: Ref, port: Option<u16>, weight: u64 = 1 }
+
+pub struct Rule {
+    matches: Vec<Match>,
+    request: Vec<HeaderChange> = [],
+    answer: Vec<HeaderChange> = [],
+    redirect: Option<Redirect> = .None,
+    backends: Vec<Backend>,
+    /// What this rule asks for and Nekyia cannot do. Such a rule is not served.
+    unsupported: str = "",
+}
+
+pub struct Route { meta: Meta, tls: bool, parents: Vec<Parent>, hosts: Vec<str>, rules: Vec<Rule> }
+
+pub struct ServicePort { name: str, port: u16 }
+
+/// `external` is the name of a service outside, as in `ExternalName`.
+pub struct Service { id: Id, ports: Vec<ServicePort>, external: str = "" }
+
+@derive(std.Eq, std.Show)
+pub struct Target { host: str, port: u16 }
+
+pub struct Slice { space: str, service: str, ports: Vec<ServicePort>, addresses: Vec<str> }
+
+/// A `ReferenceGrant`: objects of the kinds in `from` may refer to the ones in `to`.
+pub struct Grant { space: str, from: Vec<Ref>, to: Vec<Ref> }
+
+pub struct Space { name: str, labels: Vec<Label> }
+
+pub struct Class { name: str, controller: str, generation: u64 }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Source { Files, Cluster }
+
+/// Everything read from one source.
+pub struct World {
+    source: Source,
+    gateways: Vec<Gateway> = [],
+    routes: Vec<Route> = [],
+    services: Vec<Service> = [],
+    slices: Vec<Slice> = [],
+    grants: Vec<Grant> = [],
+    spaces: Vec<Space> = [],
+    classes: Vec<Class> = [],
+    damaged: Vec<Damaged> = [],
+}
+
+/// Why something could not be read: the place, such as `HTTPRoute default/photos: spec.rules`.
+@derive(std.Eq, std.Show)
+pub struct Damaged { at: str, why: str }

@@ -1,0 +1,105 @@
+namespace nekyia
+
+const FOLDERS: Folders = Folders { data: "/data", routes: "/routes", certificates: "/certificates" }
+
+priv fn route_file(name: str) -> str {
+    """
+    apiVersion: gateway.networking.k8s.io/v1
+    kind: HTTPRoute
+    metadata: {name: $name, namespace: default}
+    spec: {hostnames: [$name.home.example]}
+    """
+}
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.write_text(path, text)?
+}
+
+test "a damaged file leaves its last working version, also after a restart" {
+    provide { std.sys.MemFs } {
+        put("/routes/a.yaml", route_file("a"))?
+        put("/routes/b.yaml", route_file("b"))?
+        put("/data/saved/x", "")?
+        let first = load_files(FOLDERS, [])
+        assert first.world.routes.len() == 2 && first.faults.is_empty()
+        save_used(FOLDERS, first.files)?
+        put("/routes/a.yaml", "kind: [")?
+        let second = load_files(FOLDERS, read_used(FOLDERS))
+        assert second.world.routes.len() == 2 && second.files == first.files
+        assert second.faults.len() == 1 && second.faults[0].path == "/routes/a.yaml" && second.faults[0].kept
+        // Without an earlier version, only this file is missing.
+        let third = load_files(FOLDERS, [])
+        assert third.world.routes.len() == 1 && !third.faults[0].kept
+    }
+}
+
+test "a file that was removed is no longer used" {
+    provide { std.sys.MemFs } {
+        put("/routes/a.yaml", route_file("a"))?
+        let first = load_files(FOLDERS, [])
+        std.sys.Fs.remove("/routes/a.yaml")?
+        assert load_files(FOLDERS, first.files).world.routes.is_empty()
+    }
+}
+
+test "a route file cannot set the boundary or repeat a route" {
+    provide { std.sys.MemFs } {
+        put("/routes/a.yaml", route_file("a"))?
+        put("/routes/b.yaml", route_file("a"))?
+        put("/routes/c.yaml", "apiVersion: gateway.networking.k8s.io/v1\nkind: Gateway\nmetadata: {name: g}\nspec: {gatewayClassName: x, listeners: [{name: a, port: 80, protocol: HTTP}]}\n")?
+        put("/routes/.hidden.yaml", "kind: [")?
+        put("/routes/notes.txt", "kind: [")?
+        let l = load_files(FOLDERS, [])
+        assert l.world.routes.len() == 1 && l.world.gateways.is_empty() && l.faults.len() == 2
+    }
+}
+
+test "a saved copy that was changed or cut is not used" {
+    provide { std.sys.MemFs } {
+        put("/data/saved/x", "")?
+        let files: Vec<UsedFile> = [UsedFile { path: "/routes/a.yaml", text: route_file("a") }]
+        save_used(FOLDERS, files)?
+        assert read_used(FOLDERS) == files
+        let text = std.sys.Fs.read_text("/data/saved/files.json")?
+        put("/data/saved/files.json", text.replace("a.home", "b.home"))?
+        assert read_used(FOLDERS).is_empty()
+        put("/data/saved/files.json", text[..40])?
+        assert read_used(FOLDERS).is_empty()
+    }
+}
+
+test "without a boundary file nothing is allowed, and a damaged one is a fault" {
+    provide { std.sys.MemFs } {
+        assert read_boundary(FOLDERS)?.is_empty()
+        put("/data/gateway.yaml", "kind: [")?
+        assert (try read_boundary(FOLDERS)).is_err()
+    }
+}
+
+test "a new or changed file cannot push out one that is in use" {
+    provide { std.sys.MemFs } {
+        put("/routes/m.yaml", "${route_file("one")}\n---\n${route_file("two")}")?
+        let first = load_files(FOLDERS, [])
+        assert first.world.routes.len() == 2
+        put("/routes/a.yaml", route_file("one"))?
+        let second = load_files(FOLDERS, first.files)
+        assert second.world.routes.len() == 2 && second.faults.len() == 1 && second.faults[0].path == "/routes/a.yaml"
+        // A route can move to another file.
+        put("/routes/m.yaml", route_file("two"))?
+        let third = load_files(FOLDERS, second.files)
+        assert third.faults.is_empty() && third.world.routes.len() == 2
+    }
+}
+
+test "an empty file does not take its routes away" {
+    provide { std.sys.MemFs } {
+        put("/routes/a.yaml", route_file("a"))?
+        let first = load_files(FOLDERS, [])
+        for text in ["", "# nothing\n", "---\n"] {
+            put("/routes/a.yaml", text)?
+            let l = load_files(FOLDERS, first.files)
+            assert l.files == first.files && l.faults.len() == 1 && l.faults[0].kept
+        }
+    }
+}

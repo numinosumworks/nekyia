@@ -1,0 +1,68 @@
+namespace nekyia
+
+// Tests from the review in docs/reviews/traffic.md, by an agent that did not write the code.
+
+/// Reads route files with one route, and returns whether a request for `host` follows it.
+priv fn follows(spec: str, host: str) -> bool {
+    let t = home_table("${route_text("photos", spec)}${service_text("photos", 2342)}") catch { Damaged { .. } => return false }
+    route_for(t, ask(host, "/")) == "photos"
+}
+
+const TO_PHOTOS: str = "backendRefs: [{name: photos, port: 80}]"
+
+test "review: a route with a misspelled part is refused and not made wider" {
+    assert follows("hostnames: [photos.home.example], rules: [{$TO_PHOTOS}]", "photos.home.example")
+    assert !follows("hostname: photos.home.example, rules: [{$TO_PHOTOS}]", "bank.home.example")
+}
+
+test "review: matches that are no list do not mean every request" {
+    assert !follows("hostnames: [photos.home.example], rules: [{matches: {path: {value: /only}}, $TO_PHOTOS}]", "photos.home.example")
+}
+
+test "review: a misspelled match does not mean every request" {
+    assert !follows("hostnames: [photos.home.example], rules: [{match: [{path: {value: /only}}], $TO_PHOTOS}]", "photos.home.example")
+}
+
+test "review: filters that are no list are not ignored" {
+    assert !follows("hostnames: [photos.home.example], rules: [{filters: {type: RequestMirror}, $TO_PHOTOS}]", "photos.home.example")
+}
+
+test "review: the list that kubectl writes can be read" {
+    let world = World { source: .Files }
+    read_objects(mut world, "apiVersion: v1\nkind: List\nitems:\n- apiVersion: gateway.networking.k8s.io/v1\n  kind: HTTPRoute\n  metadata: {name: a}\n  spec: {hostnames: [a.home.example]}\n")?
+    assert world.routes.len() == 1
+}
+
+test "review: answers that the visitor does not read stop the reading of requests" {
+    provide { Gate.One } {
+        let f = Flow.new("", 80, false)
+        for _ in 0..20 {
+            for _ in 0..1000 { f.from_client.push_str("GET / HTTP/1.1\r\nHost: b\r\n\r\n") }
+            advance(mut f)
+        }
+        assert f.to_client.len() < 4 * ROOM
+    }
+}
+
+test "review: only letters without accents are made lower case in a name" {
+    // The Kelvin sign is another character than a K.
+    assert host_of("\u{212A}odi.home.example").is_none()
+}
+
+test "review: no start of an answer or a request stops the program" {
+    for text in ["", "\r\n\r\n", " \r\n\r\n", "GET\r\n\r\n", "GET \r\n\r\n", "GET  \r\n\r\n", "GET  HTTP/1.1\r\n\r\n", "HTTP/1.1 2é0\r\n\r\n", "HTTP/1.1 200é\r\n\r\n", "HTTP/1.1 éé\r\n\r\n", "HTTP/1.1 200 é\r\n\r\n", "HTTP/1.1 \r\n\r\n", "GET / HTTP/1.1\r\nHost: [\r\n\r\n", "GET / HTTP/1.1\r\nHost: ]\r\n\r\n", "GET / HTTP/1.1\r\nHost: []\r\n\r\n", "GET / HTTP/1.1\r\nHost: é:é\r\n\r\n", "GET http:// HTTP/1.1\r\nHost: a\r\n\r\n"] {
+        assert !(read_request(std.bytes.of_str(text)) is .Whole { .. })
+        let _ = read_answer(std.bytes.of_str(text), "GET")
+    }
+}
+
+test "review: no first message of an encrypted connection stops the program" {
+    // Every length up to 60, filled with one byte, inside a valid record.
+    for fill in [0u8, 1, 2, 5, 40, 127, 255] {
+        for n in 0u64..60 {
+            let b: Vec<u8> = [22, 3, 1, 0, (n + 4).to_u8(), 1, 0, 0, n.to_u8()]
+            for _ in 0..n { b.push(fill) }
+            assert !(read_hello(b) is .Name(_))
+        }
+    }
+}

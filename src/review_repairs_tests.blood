@@ -1,0 +1,204 @@
+namespace nekyia
+
+// Written for the second look at steps 6 and 7 by the reviewer, who did not write the repairs. What
+// was found is in docs/reviews/cluster-and-install.md. A test that fails here shows a fault that is
+// not repaired yet. The helpers are in review_install_tests.blood and install_tests.blood.
+
+/// The lists of a cluster that serves `host` with `fit`.
+fn lists_serving(host: str, fit: str) -> Vec<ClusterList> fails { std.json.Bad } {
+    let route = route_with("web", "r", "web", host, "").replace("\"backendRefs\"", "\"matches\":[{$fit}],\"backendRefs\"")
+    lists_of([CLASSES, list_text("Gateway", gateway_with("web", "home", OPEN_80)), list_text("HTTPRoute", route), list_text("Service", photos_in("web")), list_text("EndpointSlice", slice_to("web", "10.42.0.66", 80))])?
+}
+
+/// The last thing that was asked of systemd about the service.
+fn last_order() -> str needs { std.sys.Fs } {
+    let orders = calls().lines().filter { l => l.starts_with("systemctl") && l.ends_with("nekyia") }
+    if orders.is_empty() { "" } else { orders[orders.len() - 1].clone() }
+}
+
+test "repairs: expose refuses a name that the cluster serves, also for another path" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Net.Live, Nameless, Log.Files("/data"), Hub.Live, Keeper.Live(PLACE.folders), Certificates.Folder("/certificates"), Manage.Server(PLACE) } {
+        prepare()?
+        std.sys.write_text("/data/gateway.yaml", boundary_text(Id { space: "default", name: "nekyia" }, [new_listener(.Http, "*.home.example", 80)]))?
+        Keeper.refresh()
+        Keeper.use_cluster(lists_serving("photos.home.example", "\"path\":{\"value\":\"/a\"}")?)?
+        for path in ["/", "/a", "/b"] {
+            let answer = agent("expose", "{\"name\":\"photos.home.example\",\"to\":\"192.0.2.5:80\",\"path\":\"$path\"}")?
+            assert answer.code == "ROUTE_CONFLICT" && answer.cause.contains("web/r")
+        }
+        assert made_files().is_empty() && places() == "http://photos.home.example/a>10.42.0.66:80"
+        // Another name is still free.
+        assert agent("expose", exposing("other.home.example", "192.0.2.5:80"))?.changed
+    }
+}
+
+test "repairs: the preview of expose says what the cluster no longer serves" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Net.Live, Nameless, Log.Files("/data"), Hub.Live, Keeper.Live(PLACE.folders), Certificates.Folder("/certificates"), Manage.Server(PLACE) } {
+        prepare()?
+        std.sys.write_text("/data/gateway.yaml", boundary_text(Id { space: "default", name: "nekyia" }, [new_listener(.Http, "*.home.example", 80)]))?
+        Keeper.refresh()
+        Keeper.use_cluster(lists_serving("*.home.example", "")?)?
+        let other = Ask { port: 80, protocol: .Http, host: "photos.home.example", path: "/other" }
+        assert find_entry(Keeper.known().table, other).is_some()
+        let args = "{\"name\":\"photos.home.example\",\"to\":\"192.0.2.5:80\",\"path\":\"/api\"}"
+        let preview = as_user(1000, "expose", args, "")?
+        assert agent("expose", args)?.changed
+        // All other paths of the name went to the cluster until now.
+        let still = find_entry(Keeper.known().table, other).is_some()
+        let lines = if preview.effects is .Some(e) { std.text.join(e.lines, "\n") } else { "" }
+        assert still || lines.contains("no longer")
+    }
+}
+
+test "repairs: the cluster hears when only a part of a route is served" {
+    let files = World { source: .Files }
+    read_objects(mut files, from_file("photos", "photos.home.example", 2342))?
+    read_objects(mut files, HOME)?
+    let boundary = boundary_of(files.gateways)
+    let route = route_with("web", "r", "web", "photos.home.example\",\"other.home.example", "")
+    let cluster = cluster_world(lists_of([CLASSES, list_text("Gateway", gateway_with("web", "home", OPEN_80)), list_text("HTTPRoute", route), list_text("Service", photos_in("web")), list_text("EndpointSlice", slice_to("web", "10.42.0.66", 80))])?, [])?
+    let t = build_table(boundary, [move files, cluster])
+    let said = t.verdicts.filter({ v => v.source == .Cluster }).map { v => accepted_text(v) }
+    assert goes_to(t, "other.home.example").contains("10.42.0.66") && goes_to(t, "photos.home.example").contains("2342")
+    assert said[0] != "Nekyia serves this route"
+}
+
+test "repairs: what the previews call served is what visitors get" {
+    // The cluster passes a pattern on unopened, and a file serves one name of it with HTTPS.
+    let both = file_and_cluster("photos.home.example", "*.home.example", "")?
+    assert both.served[0].source == .Files && both.served[1].source == .Cluster
+    let https = Entry { address: "", port: 443, protocol: .Https, host: "photos.home.example", fit: Match {}, created: "", id: Id { space: "default", name: "photos" }, served: 0 }
+    let tls = Entry { protocol: .Tls, host: "*.home.example", served: 1, id: Id { space: "web", name: "r" }, ..https.clone() }
+    let t = Table { entries: [https, tls], served: [both.served[0].clone(), both.served[1].clone()] }
+    let is_opened = find_entry(t, Ask { port: 443, protocol: .Tls, host: "photos.home.example" }).is_none() && find_entry(t, Ask { port: 443, protocol: .Https, host: "photos.home.example" }).is_some()
+    assert is_opened == served_places(t).any({ p => p.0 == "https://photos.home.example" })
+}
+
+test "repairs: when the program before cannot be put back, the service is started all the same" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, Machine(["root $UNCHECKED $PROGRAM.part"]) } {
+        installed("0.2.0")?
+        std.sys.write_text(SPARE, "0.1.0")?
+        // The disk is full when the new version was not healthy.
+        assert twice() { c => try rollback_program(c) }?.code == "UPGRADE_FAILED"
+        assert last_order().contains("start")
+    }
+}
+
+test "repairs: after a change that was cut off, the next one says where the names from before are" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, Machine([]) } {
+        installed("0.2.0")?
+        std.sys.write_text(SPARE, "0.1.0")?
+        save_state()?
+        // A restore was cut off after it removed the names. At the next start the folder is empty.
+        std.sys.Fs.remove_tree(DATA)?
+        std.sys.Fs.make_dir_all(DATA)?
+        let preview = said_by() { => try rollback_program("") }?
+        assert shown(preview).contains(STATE_BEFORE)
+    }
+}
+
+test "repairs: three failures in a row keep the names from before the first one" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live } {
+        installed("0.2.0")?
+        std.sys.write_text(SPARE, "0.1.0")?
+        for _ in 0..3 {
+            provide { Machine(["cp -a $STATE_BEFORE/data"]) } { assert twice() { c => try rollback_program(c) }?.code == "UPGRADE_FAILED" }
+            std.sys.write_text("$DATA/gateway.yaml", "broken")?
+        }
+        assert std.sys.Fs.list("/var/lib")?.any({ e => e.name.starts_with("nekyia-before") && (std.sys.Fs.read_text("/var/lib/${e.name}/data/gateway.yaml") ?? "") == "names of now" })
+        assert std.sys.Fs.read_text(PROGRAM)? == "0.2.0"
+    }
+}
+
+test "repairs: a restore that fails does not turn the emergency stop on" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, Machine([]) } {
+        installed("0.1.0")?
+        backup_with("0.1.0")?
+        // The backup was made during an emergency stop.
+        std.sys.write_text("/backups/one/data/paused.json", "{\"time\":\"2026-01-01T00:00:00Z\",\"user\":\"agent\"}")?
+        assert twice() { c => try restore_state("/backups/one", c) }?.code == "BACKUP_FAILED"
+        assert std.sys.Fs.read_text("$DATA/gateway.yaml")? == "names of now"
+        assert read_pause(DATA).is_none()
+    }
+}
+
+test "repairs: a backup that cannot be restored is not called done" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, Machine([]) } {
+        installed("0.1.0")?
+        // The owner keeps a route file elsewhere, and Nekyia serves it through a link.
+        std.sys.Fs.make_dir_all("/home/owner")?
+        std.sys.write_text("/home/owner/photos.yaml", "x")?
+        std.sys.Fs.symlink("/home/owner/photos.yaml", "$ROUTES/photos.yaml")?
+        assert read_route_file("$ROUTES/photos.yaml")? == "x"
+        let made = said_by() { => try backup_state("/backups") }?
+        // `cp -a` keeps the link.
+        backup_with("0.1.0")?
+        std.sys.Fs.make_dir_all("/backups/one/routes")?
+        std.sys.Fs.symlink("/home/owner/photos.yaml", "/backups/one/routes/photos.yaml")?
+        assert !made.ok || made.warnings.any({ w => w.contains("link") }) || said_by() { => try restore_state("/backups/one", "") }?.ok
+    }
+}
+
+test "repairs: a backup from before any name was allowed can be restored" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, Machine([]) } {
+        installed("0.1.0")?
+        backup_with("0.1.0")?
+        std.sys.Fs.remove("/backups/one/data/gateway.yaml")?
+        assert shown(said_by() { => try restore_state("/backups/one", "") }?).contains("No name is allowed afterwards")
+    }
+}
+
+test "repairs: a finished upgrade that was cut off at the last step counts as checked" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, Machine([]) } {
+        installed("0.3.0")?
+        // Version 0.3.0 was healthy, and only the last `mv` of `change_program` is missing.
+        std.sys.write_text(UNCHECKED, "0.2.0")?
+        std.sys.write_text("/candidate", "0.4.0")?
+        assert (try change_program("/candidate", "0.4.0", .None)).is_err()
+        assert std.sys.Fs.read_text(PROGRAM)? == "0.3.0"
+    }
+}
+
+test "repairs: uninstall leaves no access to the cluster in older copies" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, Machine([]) } {
+        installed("0.1.0")?
+        std.sys.write_text("$DATA/cluster.json", std.json.encode(ClusterAccess { server: "https://127.0.0.1:6443", ca: "x", token: "secret-token" }))?
+        // Two changes were cut off.
+        save_state()?
+        save_state()?
+        assert twice() { c => try uninstall_service(false, c) }?.changed
+        let left: Vec<str> = []
+        for e in std.sys.Fs.list("/var/lib")? { if std.sys.Fs.exists("/var/lib/${e.name}/data/cluster.json")? { left.push(e.name.clone()) } }
+        assert std.text.join(left, " | ") == ""
+    }
+}
+
+test "repairs: no form of the confirm value is handed on to the owner" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, Machine([]) } {
+        let forms: Vec<Vec<str>> = [["/x", "--confirm", "abc"], ["--confirm", "abc", "/x"], ["--confirm=abc", "/x"], ["/x", "--confirm", "--confirm"], ["--confirm", "--confirm", "/x"], ["/x --confirm abc"]]
+        for args in forms { assert !run_on_system("restore", args).1.replace("'/x --confirm abc'", "").contains("--confirm abc") }
+    }
+}
+
+test "repairs: connect refuses an address without a name of a server" {
+    let good = ClusterAccess { server: "https://127.0.0.1:6443", ca: "-----BEGIN CERTIFICATE-----\nx", token: "t" }
+    for server in ["https://127.0.0.1:6443", "https://[fd00::1]:6443", "https://k3s.home.example:6443", "https://k3s"] { assert is_usable(ClusterAccess { server: server.clone(), ..good.clone() }) }
+    let taken: Vec<str> = []
+    for server in ["https://:6443", "https://]", "https://a:b:c", "https://..", "https://127.0.0.1:99999"] { if is_usable(ClusterAccess { server: server.clone(), ..good.clone() }) { taken.push(server.clone()) } }
+    assert std.text.join(taken, " | ") == ""
+}
+
+test "repairs: explain says why a route over the limit is not served" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Net.Live, Nameless, Log.Files("/data"), Hub.Live, Keeper.Live(PLACE.folders), Certificates.Folder("/certificates"), Manage.Server(PLACE) } {
+        prepare()?
+        std.sys.write_text("/data/gateway.yaml", boundary_text(Id { space: "default", name: "nekyia" }, [new_listener(.Http, "*.home.example", 80)]))?
+        Keeper.refresh()
+        let matches: Vec<str> = []
+        for i in 0..64 { matches.push("{\"path\":{\"value\":\"/p$i\"}}") }
+        let routes: Vec<str> = []
+        for i in 0..70 { routes.push(route_with("web", "r$i", "web", "a$i.home.example", "").replace("\"backendRefs\"", "\"matches\":[${std.text.join(matches, ",")}],\"backendRefs\"")) }
+        Keeper.use_cluster(lists_of([CLASSES, list_text("Gateway", gateway_with("web", "home", OPEN_80)), list_text("HTTPRoute", std.text.join(routes, ",")), list_text("Service", photos_in("web")), list_text("EndpointSlice", slice_to("web", "10.42.0.7", 80))])?)?
+        assert asked("status", "").contains("names and matches")
+        assert asked("explain", "{\"about\":\"a69.home.example/p1\"}").contains("names and matches")
+    }
+}

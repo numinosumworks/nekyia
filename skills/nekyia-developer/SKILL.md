@@ -1,0 +1,59 @@
+---
+name: nekyia-developer
+description: Use when changing, testing, reviewing or releasing the code of Nekyia, the homelab gateway written in Blood, or when one of its checks or GitHub workflows fails.
+---
+
+# Changing Nekyia
+
+Read `AGENTS.md` first: it has the limits. This skill says where things are and how to prove a change. `docs/design.md` says what Nekyia must do, and `docs/adr/` why.
+
+## Where things are
+
+| Part | Files in `src/` |
+|---|---|
+| Reading routes from files and the cluster | `read`, `files`, `cluster`, `follow` |
+| The boundary, and which route gets a request | `boundary`, `table`, `decide` |
+| Traffic | `traffic`, `flow`, `heads`, `hello`, `certificates` |
+| Tools, changes and undo | `tools`, `manage`, `expose`, `allow`, `look`, `report`, `changes` |
+| Socket and MCP | `socket`, `agents` |
+| The running program | `main`, `serve`, `hub`, `keeper` |
+| Installing, upgrading and connecting | `install`, `release`, `connect` |
+
+## What must stay true
+
+- **Only `src/boundary.blood` decides what is allowed,** for every source of routes. Do not add a second check elsewhere.
+- **The owner is user number 0,** as the system reports it for the connection. Nothing in a request can say who is asking.
+- **A request that can be read in two ways is refused,** never passed on or repaired.
+- **A private key or cluster token never appears** in an answer, log, report, test result or commit. Tests make their own keys.
+- **One thread carries all traffic.** Nothing in `traffic` or `flow` may wait.
+- **Every refusal has a fixed code** with a cause and a next step. Changing or removing a code, command, option or JSON field breaks agents, so it needs a new version, as the shared conventions say.
+
+## Making a change
+
+1. Write a test that fails without the change. Tests are in `src/*_tests.blood`.
+2. Change the code, and run `blood test FILE` on what you changed.
+3. Run `tools/check.sh`. It must exit with 0.
+4. Run the tests below that belong to the part you changed.
+5. Another agent reviews the change. Never weaken a test to make it pass.
+
+A new error code also goes into `docs/errors.md`. After a change of a tool or command, run `python3 tools/make-docs.py target/nekyia`, and update `skills/nekyia-operator/SKILL.md` and `CHANGELOG.md`.
+
+| Changed part | Test | Where |
+|---|---|---|
+| Tools and permissions | `python3 tools/agent-test.py target/nekyia`, `python3 tools/review-agent.py target/nekyia` | Any computer |
+| Traffic and certificates | `python3 tools/traffic-test.py target/nekyia`, `python3 tools/review-traffic.py target/nekyia` | Any computer. With `10 3600` added, the first one moves 10 GB and takes an hour |
+| Following a cluster | `python3 tools/fake-cluster-test.py target/nekyia` | Any computer |
+| Cluster and `connect` | `tools/cluster-test.py`, `tools/conformance.sh` | GitHub, with real k3s |
+| Installing and upgrading | `tools/make-test-releases.sh`, `tools/install-test.py` | Only a throwaway machine: it changes the system |
+| Operator skill | `evals/fresh-agent.md` | A throwaway container |
+
+GitHub runs them on x86-64 and arm64. The workflow files in `.github/workflows` show how each test is started.
+
+## Releasing
+
+Only the owner releases, and only the owner has the signing key.
+
+1. All workflows are green on the commit, and the fresh-agent test passed and is saved in `evals/fresh-agent.md`.
+2. `VERSION` in `src/main.blood` and `CHANGELOG.md` have the new version.
+3. The public key is in `src/release.blood` and in `install.sh`. Both are empty until the first release.
+4. On each processor, the owner runs `tools/make-release.sh KEY_FILE FOLDER`, and once more with `--older`.

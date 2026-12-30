@@ -1,0 +1,275 @@
+namespace nekyia
+
+// Tests for what the review of steps 6 and 7 changed. The helpers are in review_install_tests.blood.
+
+fn from_file(name: str, host: str, port: u16) -> str { "apiVersion: gateway.networking.k8s.io/v1\nkind: HTTPRoute\nmetadata: {name: $name}\nspec: {parentRefs: [{name: nekyia}], hostnames: [\"$host\"], rules: [{backendRefs: [{name: $name, port: 80}]}]}\n---\n${service_text(name, port)}" }
+
+/// A route in a file for `host`, and one in the cluster for `other` with `fit`.
+fn file_and_cluster(host: str, other: str, fit: str) -> Table fails { std.json.Bad, Damaged } {
+    let files = World { source: .Files }
+    read_objects(mut files, HOME)?
+    let boundary = boundary_of(files.gateways)
+    read_objects(mut files, from_file("photos", host, 2342))?
+    let route = route_with("web", "r", "web", other, "").replace("\"backendRefs\"", "\"matches\":[{$fit}],\"backendRefs\"")
+    let cluster = cluster_world(lists_of([CLASSES, list_text("Gateway", gateway_with("web", "home", OPEN_80)), list_text("HTTPRoute", route), list_text("Service", photos_in("web")), list_text("EndpointSlice", slice_to("web", "10.42.0.66", 80))])?, [])?
+    // The order in which they are given does not matter.
+    build_table(boundary, [cluster, move files])
+}
+
+test "a name in a file belongs to its route, also when the cluster asks for less of it" {
+    for fit in ["", "\"method\":\"GET\"", "\"path\":{\"type\":\"Exact\",\"value\":\"/\"}"] {
+        for other in ["photos.home.example", "*.home.example"] { assert goes_to(file_and_cluster("photos.home.example", other, fit)?, "photos.home.example").contains("2342") }
+        // A pattern in a file keeps every name that it stands for.
+        for other in ["*.home.example", "a.home.example", "*.a.home.example"] {
+            let t = file_and_cluster("*.home.example", other, fit)?
+            for name in ["a.home.example", "b.a.home.example"] { assert goes_to(t, name).contains("2342") }
+            assert t.verdicts.any({ v => v.source == .Cluster && v.accepted == "NameUsedByFile" })
+        }
+    }
+    let t = file_and_cluster("photos.home.example", "photos.home.example", "")?
+    assert t.verdicts.any({ v => v.source == .Cluster && v.accepted == "NameUsedByFile" })
+    assert goes_to(file_and_cluster("photos.home.example", "other.home.example", "")?, "other.home.example").contains("10.42.0.66")
+}
+
+test "the routes of a cluster have a limit together, and those from files stay" {
+    let matches: Vec<str> = []
+    for i in 0..64 { matches.push("{\"path\":{\"value\":\"/p$i\"}}") }
+    let routes: Vec<str> = []
+    for i in 0..70 { routes.push(route_with("web", "r$i", "web", "a$i.home.example", "").replace("\"backendRefs\"", "\"matches\":[${std.text.join(matches, ",")}],\"backendRefs\"")) }
+    let t = table_of([CLASSES, list_text("Gateway", gateway_with("web", "home", OPEN_80)), list_text("HTTPRoute", std.text.join(routes, ",")), list_text("Service", photos_in("web")), list_text("EndpointSlice", slice_to("web", "10.42.0.7", 80))])?
+    // Each route has 64 matches and one address, so 63 of them fit into 4096.
+    assert t.entries.len() == 63 * 64
+    assert t.verdicts.filter({ v => v.accepted == "TooManyMatches" }).len() == 7
+}
+
+test "after a cut-off upgrade, neither rollback nor another upgrade loses the version that worked" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, Machine([]) } {
+        installed("0.2.0")?
+        save_state()?
+        std.sys.write_text(UNCHECKED, "0.1.0")?
+        std.sys.write_text(SPARE, "0.0.9")?
+        // Nothing answers in this test, so the change is taken back.
+        assert twice() { c => try rollback_program(c) }?.code == "UPGRADE_FAILED"
+        assert std.sys.Fs.read_text(PROGRAM)? == "0.1.0" && std.sys.Fs.read_text(SPARE)? == "0.0.9" && !std.sys.Fs.exists(UNCHECKED)?
+    }
+}
+
+test "the state from before is not deleted while it can be the only good one" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live } {
+        installed("0.2.0")?
+        std.sys.write_text(SPARE, "0.1.0")?
+        provide { Machine(["cp -a $STATE_BEFORE/data"]) } {
+            let answer = twice() { c => try rollback_program(c) }?
+            assert answer.cause.contains(STATE_BEFORE) && std.sys.Fs.exists(UNFINISHED)?
+        }
+        // The version that failed left other names behind.
+        std.sys.write_text("$DATA/gateway.yaml", "broken")?
+        provide { Machine([]) } {
+            let _ = twice() { c => try rollback_program(c) }?
+            assert std.sys.Fs.list("/var/lib")?.any({ e => e.name.starts_with("nekyia-before-") && (std.sys.Fs.read_text("/var/lib/${e.name}/data/gateway.yaml") ?? "") == "names of now" })
+        }
+        assert !std.sys.Fs.exists(UNFINISHED)?
+    }
+}
+
+test "restore shows what it allows, and takes only the backup of the preview" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, Machine([]) } {
+        installed("0.1.0")?
+        backup_with("0.1.0")?
+        let preview = said_by() { => try restore_state("/backups/one", "") }?
+        assert preview.effects is .Some(e) && std.text.join(e.lines, "\n").contains("*.wide.example on port 80")
+        std.sys.Fs.make_dir_all("/backups/one/routes")?
+        std.sys.write_text("/backups/one/routes/more.yaml", "other")?
+        assert said_by() { => try restore_state("/backups/one", preview.confirm) }?.code == "PREVIEW_OUTDATED"
+        std.sys.write_text("/backups/one/data/gateway.yaml", "not: [a list")?
+        assert said_by() { => try restore_state("/backups/one", "") }?.code == "BACKUP_FAILED"
+    }
+}
+
+test "a backup and a refusal hand out nothing that they should not" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, Machine([]) } {
+        installed("0.1.0")?
+        for name in ["cluster.json", "cluster.json.part"] { std.sys.write_text("$DATA/$name", "secret-token")? }
+        assert said_by() { => try backup_state("/backups") }?.changed
+        for e in std.sys.Fs.list("/backups")? { for f in std.sys.Fs.list("/backups/${e.name}/data")? { assert !f.name.contains("cluster.json") } }
+        let said = run_on_system("restore", ["/backups/one", "--confirm", "0123456789abcdef"]).1
+        assert said.contains("sudo nekyia restore /backups/one\"") && !said.contains("--confirm")
+    }
+}
+
+test "putting the state back takes nothing from the folder of the service" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, Machine([]) } {
+        installed("0.2.0")?
+        save_state()?
+        std.sys.write_text("$DATA/paused.json", "chosen by the service")?
+        std.sys.Fs.remove("/calls")?
+        put_state_back()?
+        // Root only moves this folder away and removes it.
+        for line in calls().lines() { assert !line.starts_with("cp") || !line.contains(" $DATA/") }
+        assert read_pause(DATA) is .Some(p) && p.time != "" && !std.sys.Fs.read_text("$DATA/paused.json")?.contains("chosen")
+        // What was in the copy at this place is removed before root writes there.
+        let at = calls().find("rm -r -f $STATE_BEFORE/data/paused.json") ?? 0
+        assert at > 0 || calls().starts_with("rm -r -f $STATE_BEFORE/data/paused.json")
+    }
+}
+
+test "when even the move back fails, the service starts and rollback finds the version before" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live } {
+        installed("0.2.0")?
+        std.sys.write_text(SPARE, "0.1.0")?
+        provide { Machine(["mv -f $UNCHECKED $PROGRAM"]) } {
+            let answer = twice() { c => try rollback_program(c) }?
+            assert answer.code == "UPGRADE_FAILED" && answer.cause.contains("sudo nekyia rollback") && last_order().contains("restart")
+            assert std.sys.Fs.exists(UNFINISHED)? && std.sys.Fs.read_text(UNCHECKED)? == "0.2.0"
+        }
+        provide { Machine([]) } { assert said_by() { => try rollback_program("") }?.effects is .Some(e) && e.target == "0.2.0" }
+    }
+}
+
+test "the copy of a change that was cut off can be restored, with the access to the cluster" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, Machine([]) } {
+        installed("0.1.0")?
+        std.sys.write_text("$DATA/gateway.yaml", boundary_text(Id { space: "default", name: "nekyia" }, [new_listener(.Http, "*.home.example", 80)]))?
+        std.sys.write_text("$DATA/cluster.json", "access")?
+        save_state()?
+        // Also after a change that ended well, the chosen copy must not be deleted.
+        end_change()
+        std.sys.Fs.remove_tree(DATA)?
+        std.sys.Fs.make_dir_all(DATA)?
+        let preview = said_by() { => try restore_state(STATE_BEFORE, "") }?
+        assert shown(preview).contains("*.home.example on port 80")
+        // Nothing answers in this test, so it is taken back, but the copy is still there.
+        assert said_by() { => try restore_state(STATE_BEFORE, preview.confirm) }?.code == "BACKUP_FAILED"
+        assert calls().contains("mv -f $RESTORE_FROM/data $DATA")
+        assert copies_before().any({ f => std.sys.Fs.exists("$f/data/cluster.json") ?? false })
+    }
+}
+
+test "uninstall that was cut off before Traefik ran still brings it back" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, Machine([]) } {
+        installed("0.1.0")?
+        std.sys.write_text(TRAEFIK_WAITS, "")?
+        assert shown(said_by() { => try uninstall_service(false, "") }?).contains("Turns Traefik on again")
+    }
+}
+
+test "one namespace cannot take the room of another, and the older routes stay" {
+    let hosts: Vec<str> = []
+    for i in 0..16 { hosts.push("\"x$i.home.example\"") }
+    let matches: Vec<str> = []
+    for i in 0..64 { matches.push("{\"path\":{\"value\":\"/p$i\"}}") }
+    let rule = "{\"matches\":[${std.text.join(matches, ",")}],\"backendRefs\":[{\"name\":\"photos\",\"port\":80}]}"
+    let wide: Vec<str> = []
+    for (name, year) in [("a", "2026"), ("b", "2024"), ("c", "2025"), ("d", "2023"), ("e", "2022")] {
+        wide.push(object("aaa", name, "\"parentRefs\":[{\"name\":\"home\",\"namespace\":\"web\"}],\"hostnames\":[${std.text.join(hosts, ",")}],\"rules\":[$rule]").replace("\"generation\"", "\"creationTimestamp\":\"$year-01-01T00:00:00Z\",\"generation\""))
+    }
+    let t = table_of([CLASSES, list_text("Gateway", gateway_with("web", "home", OPEN_80)), list_text("HTTPRoute", "${std.text.join(wide, ",")},${route_with("web", "good", "web", "good.home.example", "")}"), list_text("Service", photos_in("web")), list_text("EndpointSlice", slice_to("web", "10.42.0.7", 80))])?
+    assert goes_to(t, "good.home.example").contains("10.42.0.7")
+    let late = t.verdicts.filter { v => v.accepted == "TooManyMatches" }
+    assert late.len() == 1 && late[0].route.name == "a"
+}
+
+test "expose refuses a pattern that would take names from the cluster" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Net.Live, Nameless, Log.Files("/data"), Hub.Live, Keeper.Live(PLACE.folders), Certificates.Folder("/certificates"), Manage.Server(PLACE) } {
+        prepare()?
+        std.sys.write_text("/data/gateway.yaml", boundary_text(Id { space: "default", name: "nekyia" }, [new_listener(.Http, "*.home.example", 80)]))?
+        Keeper.refresh()
+        Keeper.use_cluster(lists_serving("photos.home.example", "")?)?
+        assert agent("expose", exposing("*.home.example", "192.0.2.5:80"))?.code == "ROUTE_CONFLICT"
+        assert places() == "http://photos.home.example>10.42.0.66:80"
+    }
+}
+
+test "after names were lost, further changes keep saying where the good copy is" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, Machine([]) } {
+        cut_off_without_names()?
+        for _ in 0..3 {
+            assert twice() { c => try rollback_program(c) }?.cause.contains("sudo nekyia restore ${good_copy()}")
+            assert has_home("${good_copy()}/data")
+        }
+        // Once the names are in use again, the next change ends it.
+        std.sys.write_text("$DATA/gateway.yaml", names_text("*.home.example"))?
+        let _ = twice() { c => try rollback_program(c) }?
+        assert !std.sys.Fs.exists(UNFINISHED)?
+    }
+}
+
+test "a file keeps the names of its listener too, also when it cannot be served" {
+    let files = World { source: .Files }
+    read_objects(mut files, HOME)?
+    let boundary = boundary_of(files.gateways)
+    read_objects(mut files, from_file("photos", "photos.home.example", 2342).replace("hostnames: [\"photos.home.example\"], rules: [{", "rules: [{filters: [{type: RequestMirror}], "))?
+    let t = build_table(boundary, [move files, cluster_world(lists_serving("a.home.example", "")?, [])?])
+    assert goes_to(t, "a.home.example") == "-"
+}
+
+test "in its own copy, Nekyia takes links only between the route files" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, Machine([]) } {
+        cut_off_without_names()?
+        std.sys.Fs.symlink("/etc/hostname", "$STATE_BEFORE/data/other.json")?
+        assert said_by() { => try restore_state(STATE_BEFORE, "") }?.cause.contains("other.json is a link")
+    }
+}
+
+test "once every name and route file is back, the next change forgets the old copy" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, Machine([]) } {
+        at_home()?
+        std.sys.Fs.make_dir_all(ROUTES)?
+        std.sys.write_text("$ROUTES/photos.yaml", "x")?
+        save_state()?
+        std.sys.Fs.remove("$ROUTES/photos.yaml")?
+        let _ = twice() { c => try rollback_program(c) }?
+        assert std.sys.Fs.exists(UNFINISHED)? && std.sys.Fs.exists("${good_copy()}/routes/photos.yaml")?
+        std.sys.write_text("$ROUTES/photos.yaml", "new")?
+        let _ = twice() { c => try rollback_program(c) }?
+        assert !std.sys.Fs.exists(UNFINISHED)?
+    }
+}
+
+/// Like `Machine([])`, but in every copy of the data folder there is a file of another user, and
+/// somebody is in the group for keys.
+layer Foreign(): std.sys.Process needs { std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let words: Vec<str> = [cmd.program.clone()]
+        for a in cmd.args { words.push(a.clone()) }
+        let line = std.text.join(words, " ")
+        let said = if words[0] == "find" { "${words[1]}/routes/other\n" } else if line == "getent group $KEYS_GROUP" { "$KEYS_GROUP:x:990:agent\n" } else { play(line, words)? ?? "" }
+        std.sys.Output { status: .Code { code: 0 }, stdout: said, stderr: "", timed_out: false, elapsed_ms: 0 }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "/tmp/nekyia" }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } {}
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+test "a copy of the data that holds a file of another user is not used" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, Foreign() } {
+        at_home()?
+        backup_with("0.1.0")?
+        for answer in [said_by() { => try backup_state("/backups") }?, twice() { c => try rollback_program(c) }?, twice() { c => try restore_state("/backups/one", c) }?] {
+            assert !answer.ok && answer.cause.contains("$DATA/routes/other")
+        }
+        assert std.sys.Fs.list("/backups")?.len() == 1
+        assert has_home(DATA) && copies_before().all({ f => !(std.sys.Fs.exists("$f/data") ?? true) }) && !std.sys.Fs.exists(UNFINISHED)?
+    }
+}
+
+test "every change of the program closes the folder with the keys, and says who else can read them" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, Machine([]) } {
+        at_home()?
+        let _ = twice() { c => try rollback_program(c) }?
+        let closed = calls().find("install -d -m 2750 -o root -g $KEYS_GROUP $KEYS")?
+        assert closed < calls().find("systemctl restart nekyia")?
+        assert key_reader_lines().is_empty()
+        provide { Foreign() } { assert std.text.join(key_reader_lines(), "").contains("agent") }
+    }
+}
+
+test "the refusal of a link in an own copy says how to remove it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, Machine([]) } {
+        cut_off_without_names()?
+        std.sys.Fs.symlink("/etc/hostname", "$STATE_BEFORE/data/other.json")?
+        assert said_by() { => try restore_state(STATE_BEFORE, "") }?.cause.contains("sudo rm $STATE_BEFORE/data/other.json")
+    }
+}

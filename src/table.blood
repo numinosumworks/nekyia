@@ -1,0 +1,359 @@
+namespace nekyia
+
+/// The name under which Nekyia looks for its Gateways in a cluster.
+const CONTROLLER: str = "numinosumworks.github.io/nekyia"
+
+const GATEWAY_GROUP: str = "gateway.networking.k8s.io"
+
+/// Where the requests of one rule can go.
+pub struct Choice {
+    name: str,
+    weight: u64,
+    targets: Vec<Target>,
+    /// Why this service cannot be used, or empty.
+    fault: str,
+}
+
+/// What happens with a request that fits.
+pub struct Served {
+    source: Source,
+    route: Id,
+    request: Vec<HeaderChange>,
+    answer: Vec<HeaderChange>,
+    redirect: Option<Redirect>,
+    choices: Vec<Choice>,
+}
+
+/// One line of the table: requests that fit all of this follow `served`.
+pub struct Entry {
+    /// The address of the Gateway, or empty for every address.
+    address: str,
+    port: u16,
+    protocol: Protocol,
+    host: str,
+    fit: Match,
+    created: str,
+    id: Id,
+    /// The place in `Table.served`.
+    served: u64,
+}
+
+/// Whether one route is served by one Gateway, and why not.
+pub struct Verdict {
+    source: Source,
+    tls: bool,
+    route: Id,
+    generation: u64,
+    parent: Parent,
+    gateway: Id,
+    /// `Accepted`, or the reason why the route is not served.
+    accepted: str,
+    /// `ResolvedRefs`, or what is wrong with its services.
+    resolved: str,
+    /// The names under which it is served.
+    hosts: Vec<str>,
+    /// The first names, with the port, that the owner has not allowed, and how many more there are.
+    outside: Vec<str>,
+    more_outside: u64,
+    /// The first names that the owner allowed and that are not served all the same, and why.
+    left_out: Vec<str>,
+    left_out_why: str,
+    /// The places of its listeners in the Gateway. Their names would need much memory.
+    listeners: Vec<u64>,
+}
+
+/// How many names a verdict keeps. Many listeners and names together would fill the memory.
+const KEPT_NAMES: u64 = 16
+
+pub struct Table {
+    entries: Vec<Entry> = [],
+    served: Vec<Served> = [],
+    verdicts: Vec<Verdict> = [],
+    /// The names and patterns of the routes in files, also of those that cannot be served.
+    owned: Vec<str> = [],
+}
+
+/// What the routes of the cluster cannot have, because a file has it or others need it.
+struct Room {
+    /// The number of entries for each namespace, and for all of them.
+    spaces: Map<str, u64>,
+    total: u64,
+    /// How many addresses the services of the route have that is added now.
+    addresses: u64,
+}
+
+/// Makes the table from everything that was read. A name outside `boundary` never gets into it.
+/// Files go first: a name that the owner gave a route there belongs to it, also through a pattern.
+priv fn build_table(boundary: Vec<Allowed>, worlds: Vec<World>) -> Table {
+    let table = Table {}
+    let room = Room { spaces: Map.new(), total: 0, addresses: 0 }
+    // A route in a file keeps its name also when Nekyia cannot serve it. Otherwise a mistake in the
+    // file would hand the visitors of that name to the cluster.
+    for world in worlds { if world.source == .Files { for route in world.routes { for h in route.hosts { for a in boundary { if common_names(a.host, h) is .Some(name) { own(mut table, name) } } } } } }
+    for source in [Source.Files, .Cluster] {
+        for world in worlds { if world.source == source { add_world(mut table, boundary, world, mut room) } }
+    }
+    table.entries.sort_by { a, b => before(a, b) }
+    table
+}
+
+fn own(mut table: Table, name: str) { if !table.owned.contains(name) { table.owned.push(name.clone()) } }
+
+/// The most entries that the routes of one namespace can have together, with the addresses of their
+/// services, so that one user of the cluster cannot take the room of the others.
+const MAX_SPACE_ENTRIES: u64 = 4096
+/// The most entries of all namespaces, so that they cannot fill the memory.
+const MAX_CLUSTER_ENTRIES: u64 = 20480
+
+priv fn add_world(mut table: Table, boundary: Vec<Allowed>, world: World, mut room: Room) {
+    let order: Vec<u64> = []
+    for i in 0..world.routes.len() { order.push(i) }
+    // When there is not enough room, the older routes stay.
+    if world.source == .Cluster { order.sort_by { a, b =>
+        let by_age = world.routes[a].meta.created.cmp(world.routes[b].meta.created)
+        if by_age != .Equal { by_age } else { world.routes[a].meta.id.cmp(world.routes[b].meta.id) }
+    } }
+    for i in order {
+        let route = world.routes[i].clone()
+        let rules: Vec<u64> = []
+        let resolved: str = "ResolvedRefs"
+        room.addresses = 0
+        for rule in route.rules {
+            let choices: Vec<Choice> = []
+            for b in rule.backends {
+                // Such a route is refused, so looking for more addresses would only cost time.
+                if world.source == .Cluster && room.addresses > MAX_SPACE_ENTRIES { break }
+                let choice = resolve(world, route, b)
+                if choice.fault.len() > 0 && resolved == "ResolvedRefs" { resolved = choice.fault.clone() }
+                room.addresses += choice.targets.len()
+                choices.push(move choice)
+            }
+            rules.push(table.served.len())
+            table.served.push(Served { source: world.source, route: route.meta.id.clone(), request: rule.request.clone(), answer: rule.answer.clone(), redirect: rule.redirect.clone(), choices })
+        }
+        let seen: Set<str> = Set.new()
+        let before = table.entries.len()
+        for parent in route.parents { attach(mut table, boundary, world, route, parent, rules, resolved, mut room, mut seen) }
+        // Nobody can reach these services through this route.
+        if world.source == .Cluster && table.entries.len() == before { for r in rules { table.served[r].choices = [] } }
+    }
+}
+
+/// Adds the route to the table for one of its parents. `seen` holds the names that it has already,
+/// because many listeners can lead to the same one.
+priv fn attach(mut table: Table, boundary: Vec<Allowed>, world: World, route: Route, parent: Parent, rules: Vec<u64>, resolved: str, mut room: Room, mut seen: Set<str>) {
+    let wanted = Id { space: if parent.ref.space.len() > 0 { parent.ref.space.clone() } else { route.meta.id.space.clone() }, name: parent.ref.name.clone() }
+    let verdict = Verdict { source: world.source, tls: route.tls, route: route.meta.id.clone(), generation: route.meta.generation, parent: parent.clone(), gateway: wanted.clone(), accepted: "Accepted", resolved: resolved.clone(), hosts: [], outside: [], more_outside: 0, left_out: [], left_out_why: "", listeners: [] }
+    let .Some(gateway) = own_gateway(world, parent.ref, wanted) else {
+        // In a cluster, the route can belong to another program.
+        if world.source == .Files {
+            verdict.accepted = "NoMatchingParent"
+            table.verdicts.push(move verdict)
+        }
+        return
+    }
+    // How far the best listener got: 0 no listener, 1 not allowed, 2 no common name, 3 fits.
+    let reached: u64 = 0
+    let unsupported = route.rules.any({ r => r.unsupported.len() > 0 })
+    let matches: u64 = 0
+    for r in route.rules { matches += r.matches.len() }
+    let space = route.meta.id.space.clone()
+    for at in 0..gateway.listeners.len() {
+        let l = gateway.listeners[at].clone()
+        if parent.section.len() > 0 && parent.section != l.name { continue }
+        if parent.port is .Some(port) && port != l.port { continue }
+        reached = std.num.max(reached, 1)
+        if !takes_route(world, gateway, l, route) { continue }
+        reached = std.num.max(reached, 2)
+        let names: Vec<str> = []
+        if route.hosts.is_empty() { names.push(l.host.clone()) }
+        for h in route.hosts { if common_names(l.host, h) is .Some(name) { names.push(name.clone()) } }
+        if names.is_empty() { continue }
+        reached = 3
+        verdict.listeners.push(at)
+        let .Some(protocol) = l.protocol else { continue }
+        for name in names {
+            let allowed = allowed_names(boundary, name, l.port, protocol)
+            if allowed.is_empty() {
+                if world.source == .Cluster && verdict.outside.len() >= KEPT_NAMES { verdict.more_outside += 1 } else { verdict.outside.push("${if name.len() == 0 { "*" } else { name.clone() }}:${l.port}") }
+            }
+            // Without names of its own, a route has those of the listener.
+            if world.source == .Files { for host in allowed { own(mut table, host) } }
+            if unsupported { continue }
+            for host in allowed {
+                if world.source == .Cluster && table.owned.any({ o => o == host || fits_host(o, host) }) {
+                    leave_out(mut verdict, host, "NameUsedByFile")
+                    continue
+                }
+                let key = "${first_address(gateway)}|${l.port}|${protocol_text(protocol)}|$host"
+                if world.source == .Cluster && !seen.contains(key) {
+                    let used = room.spaces.lookup(space) ?? 0
+                    let cost = matches + if seen.is_empty() { room.addresses } else { 0 }
+                    if used + cost > MAX_SPACE_ENTRIES || room.total + cost > MAX_CLUSTER_ENTRIES {
+                        leave_out(mut verdict, host, "TooManyMatches")
+                        continue
+                    }
+                    room.spaces.insert(space.clone(), used + cost)
+                    room.total += cost
+                }
+                if !verdict.hosts.contains(host) { verdict.hosts.push(host.clone()) }
+                if !seen.insert(key) { continue }
+                for i in 0..route.rules.len() {
+                    for fit in route.rules[i].matches {
+                        table.entries.push(Entry { address: first_address(gateway), port: l.port, protocol, host: host.clone(), fit: fit.clone(), created: route.meta.created.clone(), id: route.meta.id.clone(), served: rules[i] })
+                    }
+                }
+            }
+        }
+    }
+    if reached == 0 { verdict.accepted = "NoMatchingParent" }
+    if reached == 1 { verdict.accepted = "NotAllowedByListeners" }
+    if reached == 2 {
+        verdict.accepted = "NoMatchingListenerHostname"
+        // With files, the listeners are the boundary itself.
+        if world.source == .Files {
+            verdict.accepted = "OutsideBoundary"
+            verdict.outside = route.hosts.clone()
+        }
+    }
+    if reached == 3 && verdict.hosts.is_empty() { verdict.accepted = if unsupported { "UnsupportedValue" } else if verdict.left_out_why != "" { verdict.left_out_why.clone() } else { "OutsideBoundary" } }
+    table.verdicts.push(move verdict)
+}
+
+fn leave_out(mut verdict: Verdict, host: str, why: str) {
+    verdict.left_out_why = why.clone()
+    if verdict.left_out.len() < KEPT_NAMES && !verdict.left_out.contains(host) { verdict.left_out.push(host.clone()) }
+}
+
+priv fn protocol_text(p: Protocol) -> str { match p { .Http => "http", .Https => "https", .Tls => "tls" } }
+
+priv fn first_address(g: Gateway) -> str { if g.addresses.len() > 0 { g.addresses[0].clone() } else { "" } }
+
+/// The Gateway that `wanted` names, if it is one of Nekyia's.
+priv fn own_gateway(world: World, ref: Ref, wanted: Id) -> Option<Gateway> {
+    if ref.kind != "Gateway" || ref.group != GATEWAY_GROUP { return .None }
+    for g in world.gateways { if g.meta.id == wanted && is_own(world, g) { return .Some(g.clone()) } }
+    .None
+}
+
+priv fn is_own(world: World, g: Gateway) -> bool {
+    world.source == .Files || world.classes.any({ c => c.name == g.class && c.controller == CONTROLLER })
+}
+
+/// Whether the listener is for this kind of route, from this namespace.
+priv fn takes_route(world: World, g: Gateway, l: Listener, route: Route) -> bool {
+    let .Some(protocol) = l.protocol else { return false }
+    if route.tls != (protocol == .Tls) || protocol == .Tls && !l.passthrough { return false }
+    let kind: str = if route.tls { "TLSRoute" } else { "HTTPRoute" }
+    if !l.kinds.is_empty() && !l.kinds.any({ k => k.kind == kind && k.group == GATEWAY_GROUP }) { return false }
+    match l.from {
+        .Same => route.meta.id.space == g.meta.id.space,
+        .All => true,
+        .None => false,
+        .Labels(wanted) => {
+            for s in world.spaces {
+                if s.name == route.meta.id.space { return wanted.all({ w => s.labels.any({ l => l == w }) }) }
+            }
+            false
+        }
+    }
+}
+
+/// Whether a `ReferenceGrant` lets an object of this kind refer to `to`.
+priv fn is_granted(world: World, from_kind: str, from_space: str, to: Ref, space: str) -> bool {
+    if space == from_space { return true }
+    for g in world.grants {
+        if g.space != space { continue }
+        if !g.from.any({ f => f.group == GATEWAY_GROUP && f.kind == from_kind && f.space == from_space }) { continue }
+        if g.to.any({ t => t.group == to.group && t.kind == to.kind && (t.name.len() == 0 || t.name == to.name) }) { return true }
+    }
+    false
+}
+
+/// Finds the addresses of a service.
+priv fn resolve(world: World, route: Route, b: Backend) -> Choice {
+    let space = if b.ref.space.len() > 0 { b.ref.space.clone() } else { route.meta.id.space.clone() }
+    let choice = Choice { name: "$space/${b.ref.name}", weight: b.weight, targets: [], fault: "" }
+    if b.ref.group.len() > 0 || b.ref.kind != "Service" {
+        choice.fault = "InvalidKind"
+        return choice
+    }
+    if !is_granted(world, if route.tls { "TLSRoute" } else { "HTTPRoute" }, route.meta.id.space, b.ref, space) {
+        choice.fault = "RefNotPermitted"
+        return choice
+    }
+    choice.fault = "BackendNotFound"
+    let .Some(port) = b.port else { return choice }
+    for s in world.services {
+        if s.id.space != space || s.id.name != b.ref.name { continue }
+        if s.external.len() > 0 {
+            // A name could point an account in the cluster at anything, so only files may use one.
+            if world.source == .Files {
+                choice.fault = ""
+                choice.targets.push(Target { host: s.external.clone(), port })
+            }
+            return choice
+        }
+        for p in s.ports {
+            if p.port != port { continue }
+            choice.fault = ""
+            for slice in world.slices {
+                if slice.space != space || slice.service != s.id.name { continue }
+                for sp in slice.ports {
+                    if sp.name != p.name { continue }
+                    for address in slice.addresses {
+                        let target = Target { host: address.clone(), port: sp.port }
+                        if world.source == .Files || !is_local(address) { choice.targets.push(move target) }
+                    }
+                }
+            }
+        }
+    }
+    // Sorted, so that finding the same address twice takes little time also with thousands of them.
+    choice.targets.sort_by { a, b => if a.host == b.host { a.port.cmp(b.port) } else { a.host.cmp(b.host) } }
+    let all = std.mem.take(mut choice.targets)
+    for t in all { if choice.targets.is_empty() || choice.targets[choice.targets.len() - 1] != t { choice.targets.push(t.clone()) } }
+    choice
+}
+
+priv fn is_loopback(ip: std.sys.IpAddr) -> bool {
+    if ip is .V4(v4) { v4.octets()[0] == 127 } else { ip.text() == "::1" }
+}
+
+/// Whether an address means this server itself or only its own cable. The cluster may not send
+/// traffic there, because programs listen there that trust everyone who can reach them.
+priv fn is_local(address: str) -> bool {
+    let ip = std.sys.IpAddr.parse(address) catch { std.Malformed { .. } => return true }
+    match ip {
+        .V4(v4) => {
+            let o = v4.octets()
+            o[0] == 0 || o[0] == 127 || o[0] >= 224 || o[0] == 169 && o[1] == 254
+        }
+        // The first block holds loopback and the IPv4 addresses written as IPv6.
+        .V6(v6) => {
+            let o = v6.octets()
+            o[0] == 0 || o[0] >= 254
+        }
+    }
+}
+
+/// The order of the Gateway API: the first entry that fits a request wins.
+priv fn before(a: Entry, b: Entry) -> Ordering {
+    let steps = [
+        host_rank(b.host).cmp(host_rank(a.host)),
+        path_rank(b.fit).cmp(path_rank(a.fit)),
+        a.fit.method.is_empty().cmp(b.fit.method.is_empty()),
+        b.fit.headers.len().cmp(a.fit.headers.len()),
+        b.fit.query.len().cmp(a.fit.query.len()),
+        a.created.cmp(b.created),
+        a.id.cmp(b.id),
+        a.served.cmp(b.served),
+    ]
+    for s in steps { if s != .Equal { return s } }
+    .Equal
+}
+
+/// An exact name goes before every pattern, and a longer pattern before a shorter one.
+priv fn host_rank(host: str) -> u64 { if host.starts_with("*") || host.len() == 0 { host.len() } else { 1000 + host.len() } }
+
+priv fn path_rank(fit: Match) -> u64 { if fit.exact { 1_000_000_000 } else { fit.path.len() } }

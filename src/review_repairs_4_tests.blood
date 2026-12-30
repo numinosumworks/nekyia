@@ -1,0 +1,34 @@
+namespace nekyia
+
+// Written for the fifth look at steps 6 and 7 by the reviewer, who did not write the repairs. What was
+// found is in docs/reviews/cluster-and-install.md. A test that fails here shows a fault that is not
+// repaired yet. The helpers are in the other tests of the review.
+
+test "fifth: routes made with expose that are still lost are not forgotten" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, Machine([]) } {
+        at_home()?
+        std.sys.write_text("$DATA/routes/photos.yaml", "x")?
+        save_state()?
+        // A restore was cut off, and the owner allows the same names again by hand.
+        std.sys.Fs.remove_tree(DATA)?
+        std.sys.Fs.make_dir_all("$DATA/routes")?
+        std.sys.write_text("$DATA/gateway.yaml", names_text("*.home.example"))?
+        let answer = twice() { c => try rollback_program(c) }?
+        let good = good_copy()
+        dbg("A unfinished=${std.sys.Fs.exists(UNFINISHED)?} good=$good made=${has_photos("$good/data/routes")} cause=${answer.cause}")
+        assert std.sys.Fs.exists(UNFINISHED)? && has_photos("${good_copy()}/data/routes") || answer.cause.contains("$STATE_BEFORE-")
+    }
+}
+
+test "fifth: the preview of a restore says when another copy is the good one" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, Machine([]) } {
+        cut_off_without_names()?
+        // Until now, doctor named /var/lib/nekyia-before. This change moves the good copy.
+        let _ = twice() { c => try rollback_program(c) }?
+        assert good_copy() != STATE_BEFORE && !has_home("$STATE_BEFORE/data")
+        // The owner still runs the command from before. When it ends well, it removes the mark.
+        let pv = said_by() { => try restore_state(STATE_BEFORE, "") }?
+        dbg("B good=${good_copy()} shown=${shown(pv)}")
+        assert shown(pv).contains(good_copy())
+    }
+}

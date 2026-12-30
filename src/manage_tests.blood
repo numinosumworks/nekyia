@@ -1,0 +1,317 @@
+namespace nekyia
+
+test "the system says who asked" {
+    let users = "root:x:0:0:root:/root:/bin/sh\n# 7:x:8\nbroken\n:x:9:9::/:\nagent:x:1001:1001::/home/agent:/bin/sh\nagain:x:1001:1001::/:\n"
+    assert user_name(users, 0) == .Some("root") && user_name(users, 1001) == .Some("agent")
+    // A name, and nothing else, must stand before the first colon.
+    for uid in [1u32, 9, 100, 10010] { assert user_name(users, uid).is_none() }
+}
+
+const PLACE: Place = Place { folders: Folders { data: "/data", routes: "/routes", certificates: "/certificates" }, ports: Ports {}, started: 0 }
+
+fn as_user(uid: u32, tool: str, args: str, confirm: str) -> ChangeAnswer needs { Manage } fails { std.json.Bad } {
+    std.json.decode<ChangeAnswer>(Manage.call(Caller { uid, user: "u$uid" }, ToolCall { tool: tool.clone(), args: args.clone(), confirm: confirm.clone() }))?
+}
+
+/// Asks for a preview and confirms it.
+fn confirmed(uid: u32, tool: str, args: str) -> ChangeAnswer needs { Manage } fails { std.json.Bad } {
+    let preview = as_user(uid, tool, args, "")?
+    if !preview.ok || preview.confirm == "" { return preview }
+    as_user(uid, tool, args, preview.confirm)?
+}
+
+fn agent(tool: str, args: str) -> ChangeAnswer needs { Manage } fails { std.json.Bad } { confirmed(1000, tool, args)? }
+fn owner(tool: str, args: str) -> ChangeAnswer needs { Manage } fails { std.json.Bad } { confirmed(0, tool, args)? }
+
+fn exposing(name: str, to: str) -> str { "{\"name\":\"$name\",\"to\":\"$to\"}" }
+
+fn asked(tool: str, args: str) -> str needs { Manage } { Manage.call(Caller { uid: 1000, user: "agent" }, ToolCall { tool: tool.clone(), args: args.clone() }) }
+
+/// No name has an address.
+layer Nameless: std.sys.Dns {
+    fn resolve(_host: str) -> Vec<str> fails { std.sys.DnsError } { [] }
+}
+
+fn made_files() -> Vec<str> needs { std.sys.Fs } { (std.sys.Fs.list("/data/routes") ?? []).map { e => e.name.clone() } }
+
+fn places() -> str needs { Keeper } { std.text.join(served_places(Keeper.known().table).map({ p => "${p.0}>${p.1}" }), " ") }
+
+fn prepare() needs { std.sys.Fs, Keeper } fails { std.sys.IoError } {
+    for folder in ["/data/routes", "/data/saved", "/data/history", "/routes", "/certificates"] { std.sys.Fs.make_dir_all(folder)? }
+    Keeper.start()
+}
+
+test "an agent exposes a service in two steps, inside the boundary only" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Net.Live, Nameless, Log.Files("/data"), Hub.Live, Keeper.Live(PLACE.folders), Certificates.Folder("/certificates"), Manage.Server(PLACE) } {
+        prepare()?
+        let refused = agent("expose", exposing("photos.home.example", "127.0.0.1:1"))?
+        assert refused.code == "OUTSIDE_BOUNDARY" && refused.next[0] == Step { action: "sudo nekyia allow photos.home.example", needs: "owner" }
+        assert owner("allow", "{\"name\":\"*.home.example\"}")?.changed
+        let preview = as_user(1000, "expose", exposing("photos.home.example", "127.0.0.1:1"), "")?
+        assert preview.ok && !preview.changed && preview.confirm.len() == 16 && made_files().is_empty()
+        assert preview.warnings == ["Nothing takes connections at 127.0.0.1:1 now"]
+        let wrong = as_user(1000, "expose", exposing("photos.home.example", "127.0.0.1:1"), "0123456789abcdef")?
+        assert wrong.code == "PREVIEW_OUTDATED" && made_files().is_empty()
+        // The confirmation belongs to exactly these arguments.
+        assert as_user(1000, "expose", exposing("photos.home.example", "127.0.0.1:2"), preview.confirm)?.code == "PREVIEW_OUTDATED"
+        assert as_user(1000, "expose", exposing("photos.home.example", "127.0.0.1:1"), preview.confirm)?.changed
+        assert places() == "http://photos.home.example>127.0.0.1:1"
+        assert agent("expose", exposing("photos.home.example", "127.0.0.1:2"))?.code == "ROUTE_CONFLICT"
+        assert agent("expose", exposing("photos.other.example", "127.0.0.1:1"))?.code == "OUTSIDE_BOUNDARY"
+        for wide in ["*.example", "home.example"] { assert agent("expose", exposing(wide, "127.0.0.1:1"))?.code == "OUTSIDE_BOUNDARY" }
+        // The same again changes nothing, and is no error.
+        let again = agent("expose", exposing("photos.home.example", "127.0.0.1:1"))?
+        assert again.ok && !again.changed
+    }
+}
+
+test "only user number 0 is the owner" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Net.Live, Nameless, Log.Files("/data"), Hub.Live, Keeper.Live(PLACE.folders), Certificates.Folder("/certificates"), Manage.Server(PLACE) } {
+        prepare()?
+        for (tool, args) in [("allow", "{\"name\":\"a.example\"}"), ("disallow", "{\"name\":\"a.example\"}"), ("https", "{\"on\":true}"), ("resume", ""), ("limit", "{\"changes_an_hour\":100}")] {
+            for uid in [1u32, 1000, 4294967295] {
+                let answer = as_user(uid, tool, args, "")?
+                assert !answer.ok && answer.code == "APPROVAL_NEEDED" && answer.next[0].action.starts_with("sudo nekyia $tool") && answer.next[0].needs == "owner"
+            }
+        }
+        assert !std.sys.Fs.exists("/data/gateway.yaml")? && !std.sys.Fs.exists("/data/change-limit.json")?
+        // Nor can the arguments claim it.
+        for args in ["{\"name\":\"a.example\",\"uid\":0}", "{\"name\":\"a.example\",\"user\":\"root\"}"] { assert as_user(1000, "allow", args, "")?.code == "WRONG_USE" }
+    }
+}
+
+test "what an agent gives cannot get into the files as more than text" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Net.Live, Nameless, Log.Files("/data"), Hub.Live, Keeper.Live(PLACE.folders), Certificates.Folder("/certificates"), Manage.Server(PLACE) } {
+        prepare()?
+        assert owner("allow", "{\"name\":\"*.home.example\"}")?.changed
+        for name in ["a.home.example\\\"]\\n---", "A.home.example", "", "a b.home.example", "../x.home.example", "a.home.example:80"] { assert agent("expose", exposing(name, "127.0.0.1:1"))?.code == "WRONG_USE" }
+        for to in ["127.0.0.1", "127.0.0.1:0", "1.2.3:80", "nas.lan:80\\n", "nas.lan:80 x", "http://nas.lan:80", "*.lan:80"] { assert agent("expose", exposing("a.home.example", to))?.code == "WRONG_USE" }
+        // Nekyia itself, addresses for many, and the address for cloud secrets.
+        for to in ["127.0.0.1:80", "localhost:443", "169.254.169.254:80", "0.0.0.0:80", "224.0.0.1:80", "[::]:80", "[fe80::1]:80"] { assert agent("expose", exposing("a.home.example", to))?.code == "TARGET_NOT_POSSIBLE" }
+        for path in ["a", "/../x", "/a\\\"b\\nc", "/%2e%2e/x"] { assert agent("expose", "{\"name\":\"a.home.example\",\"to\":\"127.0.0.1:1\",\"path\":\"$path\"}")?.code == "WRONG_USE" }
+        assert made_files().is_empty()
+    }
+}
+
+test "a wide name shows what it takes over, and its own name wins" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Net.Live, Nameless, Log.Files("/data"), Hub.Live, Keeper.Live(PLACE.folders), Certificates.Folder("/certificates"), Manage.Server(PLACE) } {
+        prepare()?
+        assert owner("allow", "{\"name\":\"*.home.example\"}")?.changed
+        assert agent("expose", exposing("*.home.example", "127.0.0.1:1"))?.changed
+        let preview = as_user(1000, "expose", exposing("any.home.example", "127.0.0.1:2"), "")?
+        let .Some(effects) = preview.effects else { assert false; return }
+        assert effects.lines.any { l => l.contains("Until now") && l.contains("127.0.0.1:1") }
+        assert agent("expose", exposing("any.home.example", "127.0.0.1:2"))?.changed && made_files().len() == 2
+    }
+}
+
+test "undo brings back the routes from before, but never outside the boundary" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Net.Live, Nameless, Log.Files("/data"), Hub.Live, Keeper.Live(PLACE.folders), Certificates.Folder("/certificates"), Manage.Server(PLACE) } {
+        prepare()?
+        assert owner("allow", "{\"name\":\"a.example\"}")?.changed && owner("allow", "{\"name\":\"b.example\"}")?.changed
+        assert agent("expose", exposing("a.example", "127.0.0.1:1"))?.next[0].action == "undo 1"
+        assert agent("expose", exposing("b.example", "127.0.0.1:2"))?.next[0].action == "undo 2"
+        assert agent("remove", "{\"route\":\"a.example\"}")?.changed && places() == "http://b.example>127.0.0.1:2"
+        assert agent("undo", "{\"number\":3}")?.changed && places() == "http://a.example>127.0.0.1:1 http://b.example>127.0.0.1:2"
+        assert agent("undo", "{\"number\":1}")?.changed && places() == ""
+        // An undo can be undone, and the owner's last word on names counts.
+        assert owner("disallow", "{\"name\":\"a.example\"}")?.changed
+        let back = agent("undo", "{\"number\":5}")?
+        let .Some(effects) = back.effects else { assert false; return }
+        assert back.changed && effects.lines.any { l => l.contains("a-example stays out") }
+        assert places() == "http://b.example>127.0.0.1:2" && made_files().len() == 1
+        assert agent("undo", "{\"number\":99}")?.code == "CHANGE_NOT_FOUND"
+        assert std.json.decode<UndoList>(asked("undo", ""))?.changes.len() == 6
+    }
+}
+
+test "only the last 50 changes are kept" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Net.Live, Nameless, Log.Files("/data"), Hub.Live, Keeper.Live(PLACE.folders), Certificates.Folder("/certificates"), Manage.Server(PLACE) } {
+        prepare()?
+        let none: Vec<UsedFile> = []
+        for _ in 0..53 { let _ = save_history("/data", none, "x", Effects { action: "expose", target: "a", lines: [] }, std.sys.Clock.wall()) ?? 0 }
+        let numbers = history_numbers("/data")?
+        assert numbers.len() == 50 && numbers[0] == 4 && numbers[49] == 53
+    }
+}
+
+test "the emergency stop freezes every route until the owner lifts it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Net.Live, Nameless, Log.Files("/data"), Hub.Live, Keeper.Live(PLACE.folders), Certificates.Folder("/certificates"), Manage.Server(PLACE) } {
+        prepare()?
+        assert owner("allow", "{\"name\":\"*.home.example\"}")?.changed && agent("expose", exposing("a.home.example", "127.0.0.1:1"))?.changed
+        assert as_user(1000, "pause", "", "")?.changed
+        for (tool, args) in [("expose", exposing("b.home.example", "127.0.0.1:1")), ("remove", "{\"route\":\"a.home.example\"}"), ("undo", "{\"number\":1}"), ("doctor", "{\"repair\":true}")] { assert agent(tool, args)?.code == "CHANGES_PAUSED" }
+        assert owner("allow", "{\"name\":\"x.example\"}")?.code == "CHANGES_PAUSED"
+        // Files made by hand do not change anything now either, also not after a restart.
+        std.sys.write_text("/routes/b.yaml", exposed_text(Id { space: "default", name: "nekyia" }, "b", ExposeArgs { name: "b.home.example", to: "" }, Target { host: "127.0.0.1", port: 2 }))?
+        std.sys.Fs.remove("/data/routes/${made_files()[0]}")?
+        Keeper.refresh()
+        assert places() == "http://a.home.example>127.0.0.1:1"
+        provide { Keeper.Live(PLACE.folders) } {
+            Keeper.start()
+            assert places() == "http://a.home.example>127.0.0.1:1"
+        }
+        assert agent("resume", "")?.code == "APPROVAL_NEEDED" && as_user(0, "resume", "", "")?.changed
+        Keeper.refresh()
+        assert places() == "http://b.home.example>127.0.0.1:2"
+        // A stop whose file cannot be read is still a stop.
+        std.sys.write_text("/data/paused.json", "{")?
+        assert agent("expose", exposing("c.home.example", "127.0.0.1:1"))?.code == "CHANGES_PAUSED"
+    }
+}
+
+test "ten changes an hour, also after a restart or with a wrong clock" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Net.Live, Nameless, Log.Files("/data"), Hub.Live, Keeper.Live(PLACE.folders), Certificates.Folder("/certificates"), Manage.Server(PLACE) } {
+        prepare()?
+        assert owner("allow", "{\"name\":\"*.home.example\"}")?.changed
+        for i in 0..10 { assert agent("expose", exposing("a$i.home.example", "127.0.0.1:1"))?.changed }
+        let refused = agent("expose", exposing("b.home.example", "127.0.0.1:1"))?
+        assert refused.code == "CHANGE_LIMIT_REACHED" && refused.until != "" && made_files().len() == 10
+        provide { Manage.Server(PLACE) } { assert agent("expose", exposing("b.home.example", "127.0.0.1:1"))?.code == "CHANGE_LIMIT_REACHED" }
+        // The stop always works, and the owner has no limit.
+        assert as_user(1000, "pause", "", "")?.changed && as_user(0, "resume", "", "")?.changed
+        assert owner("allow", "{\"name\":\"x.example\"}")?.changed && as_user(0, "limit", "{\"changes_an_hour\":12}", "")?.changed
+        assert agent("expose", exposing("b.home.example", "127.0.0.1:1"))?.changed
+        std.sys.Clock.Test.advance(std.time.seconds(3601))
+        assert agent("expose", exposing("c.home.example", "127.0.0.1:1"))?.changed
+        for n in ["0", "101"] { assert as_user(0, "limit", "{\"changes_an_hour\":$n}", "")?.code == "WRONG_USE" }
+    }
+}
+
+test "a change that cannot be logged does not happen" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Net.Live, Nameless, Log.Files("/data"), Hub.Live, Keeper.Live(PLACE.folders), Certificates.Folder("/certificates"), Manage.Server(PLACE) } {
+        prepare()?
+        assert owner("allow", "{\"name\":\"*.home.example\"}")?.changed
+        let log = std.sys.Fs.read_text("/data/changes.log")?
+        assert log.lines().len() == 2 && log.contains("\"user\":\"u0\"") && log.contains("\"result\":\"done\"")
+        std.sys.Fs.remove("/data/changes.log")?
+        std.sys.Fs.make_dir_all("/data/changes.log")?
+        assert agent("expose", exposing("a.home.example", "127.0.0.1:1"))?.code == "CHANGES_NOT_SAFE" && made_files().is_empty()
+    }
+}
+
+test "a route file made by hand is not Nekyia's to remove or replace" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Net.Live, Nameless, Log.Files("/data"), Hub.Live, Keeper.Live(PLACE.folders), Certificates.Folder("/certificates"), Manage.Server(PLACE) } {
+        prepare()?
+        assert owner("allow", "{\"name\":\"*.home.example\"}")?.changed
+        std.sys.write_text("/routes/b.yaml", exposed_text(Id { space: "default", name: "nekyia" }, "mine", ExposeArgs { name: "b.home.example", to: "" }, Target { host: "127.0.0.1", port: 2 }))?
+        Keeper.refresh()
+        assert agent("remove", "{\"route\":\"b.home.example\"}")?.code == "ROUTE_NOT_OWN" && agent("remove", "{\"route\":\"nekyia/mine\"}")?.code == "ROUTE_NOT_OWN"
+        assert agent("remove", "{\"route\":\"nothing\"}")?.code == "ROUTE_NOT_FOUND"
+        assert agent("expose", exposing("b.home.example", "127.0.0.1:1"))?.code == "ROUTE_CONFLICT"
+    }
+}
+
+test "the owner's commands show what they do to the traffic" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Net.Live, Nameless, Log.Files("/data"), Hub.Live, Keeper.Live(PLACE.folders), Certificates.Folder("/certificates"), Manage.Server(PLACE) } {
+        prepare()?
+        assert owner("allow", "{\"name\":\"a.example\"}")?.changed && agent("expose", exposing("a.example", "127.0.0.1:1"))?.changed
+        let preview = as_user(0, "disallow", "{\"name\":\"a.example\"}", "")?
+        let .Some(effects) = preview.effects else { assert false; return }
+        assert preview.next[0].needs == "owner" && effects.lines.any { l => l.contains("http://a.example is no longer served") }
+        assert owner("disallow", "{\"name\":\"a.example\"}")?.changed && places() == ""
+        assert owner("disallow", "{\"name\":\"a.example\"}")?.code == "NAME_NOT_ALLOWED"
+        let on = owner("https", "{\"on\":true}")?
+        assert on.code == "NAME_NOT_ALLOWED"
+        assert owner("allow", "{\"name\":\"a.example\"}")?.changed
+        let warned = as_user(0, "https", "{\"on\":true}", "")?
+        assert warned.warnings.len() == 3 && warned.warnings[0].contains("not audited")
+        assert owner("https", "{\"on\":true}")?.changed && Keeper.known().boundary.any { b => b.protocol == .Https }
+        assert places().contains("https://a.example>127.0.0.1:1")
+        assert owner("https", "{\"on\":false}")?.changed && !Keeper.known().boundary.any { b => b.protocol == .Https }
+        // What the owner wrote by hand is never lost.
+        std.sys.write_text("/data/gateway.yaml", std.sys.Fs.read_text("/data/gateway.yaml")?.replace("from: All", "from: Same"))?
+        Keeper.refresh()
+        assert owner("allow", "{\"name\":\"b.example\"}")?.code == "BOUNDARY_BY_HAND"
+    }
+}
+
+test "a damaged file of Nekyia is repaired twice, and then only reported" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Net.Live, Nameless, Log.Files("/data"), Hub.Live, Keeper.Live(PLACE.folders), Certificates.Folder("/certificates"), Manage.Server(PLACE) } {
+        prepare()?
+        assert owner("allow", "{\"name\":\"*.home.example\"}")?.changed && agent("expose", exposing("a.home.example", "127.0.0.1:1"))?.changed
+        let path = "/data/routes/${made_files()[0]}"
+        let good = std.sys.Fs.read_text(path)?
+        for _ in 0..2 {
+            std.sys.write_text(path, "kind: [")?
+            Keeper.refresh()
+            assert std.sys.Fs.read_text(path)? == good
+        }
+        std.sys.write_text(path, "kind: [")?
+        Keeper.refresh()
+        assert std.sys.Fs.read_text(path)? == "kind: [" && places() == "http://a.home.example>127.0.0.1:1"
+        let health = std.json.decode<HealthReport>(asked("doctor", ""))?
+        assert !health.healthy && health.faults.any { f => f.code == "REPAIR_STOPPED" } && health.faults.any { f => f.code == "DNS_MISSING" } && health.faults.any { f => f.code == "SERVICE_UNREACHABLE" }
+        assert agent("doctor", "{\"repair\":true}")?.changed && std.sys.Fs.read_text(path)? == good
+    }
+}
+
+test "explain names the reason, the closest route and the owner's command" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Net.Live, Nameless, Log.Files("/data"), Hub.Live, Keeper.Live(PLACE.folders), Certificates.Folder("/certificates"), Manage.Server(PLACE) } {
+        prepare()?
+        assert owner("allow", "{\"name\":\"*.home.example\"}")?.changed && agent("expose", exposing("photos.home.example", "127.0.0.1:1"))?.changed
+        let typo = std.json.decode<Explanation>(asked("explain", "{\"about\":\"http://fotos.home.example/x?y\"}"))?
+        assert typo.code == "NO_ROUTE" && typo.closest[0].contains("photos.home.example")
+        let outside = std.json.decode<Explanation>(asked("explain", "{\"about\":\"photos.other\"}"))?
+        assert outside.code == "OUTSIDE_BOUNDARY" && outside.next[0] == Step { action: "sudo nekyia allow photos.other", needs: "owner" }
+        let good = std.json.decode<Explanation>(asked("explain", "{\"about\":\"photos.home.example\"}"))?
+        assert good.code == "" && good.places.len() == 1 && good.places[0].contains("127.0.0.1:1")
+        let number = Gate.save_fault("fotos.home.example", "GET", "/", Fault { status: 404, code: "NO_ROUTE", cause: "No route" })
+        assert std.json.decode<Explanation>(asked("explain", "{\"about\":\"$number\"}"))?.faults[0].number == number
+        assert asked("explain", "{\"about\":\"00000000\"}").contains("FAULT_NOT_FOUND")
+    }
+}
+
+test "a report hides names, and copies no text that somebody else wrote" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Net.Live, Nameless, Log.Files("/data"), Hub.Live, Keeper.Live(PLACE.folders), Certificates.Folder("/certificates"), Manage.Server(PLACE) } {
+        prepare()?
+        assert owner("allow", "{\"name\":\"*.secret.example\"}")?.changed && agent("expose", exposing("photos.secret.example", "127.0.0.1:1"))?.changed
+        let _ = Gate.save_fault("photos.secret.example", "GET", "/token=abc", Fault { status: 502, code: "SERVICE_UNREACHABLE", cause: "photos.secret.example", route: "nekyia/photos-secret-example" })
+        Log.line("{\"time\":\"secret\",\"event\":\"secret\",\"about\":\"/home/secret\",\"code\":\"secret\"}")
+        let report = asked("report", "")
+        assert std.json.decode<Collected>(report)?.requests[0].code == "SERVICE_UNREACHABLE" && !report.contains("secret") && !report.contains("abc")
+        assert asked("report", "{\"with_names\":true}").contains("photos.secret.example")
+    }
+}
+
+test "status shows the boundary and the changes left" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Net.Live, Nameless, Log.Files("/data"), Hub.Live, Keeper.Live(PLACE.folders), Certificates.Folder("/certificates"), Manage.Server(PLACE) } {
+        prepare()?
+        assert owner("allow", "{\"name\":\"*.home.example\"}")?.changed && agent("expose", exposing("a.home.example", "127.0.0.1:1"))?.changed
+        let status = std.json.decode<StatusReport>(asked("status", ""))?
+        assert status.routes_served == 1 && status.changes_left == .Some(9) && status.boundary.len() == 2 && status.paused.is_none() && status.version == VERSION
+        assert asked("nonsense", "").contains("UNKNOWN_COMMAND") && asked("status", "{\"x\":1}").contains("WRONG_USE")
+    }
+}
+
+test "only the owner connects a cluster, and its token is never shown" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Net.Live, Nameless, Log.Files("/data"), Hub.Live, Keeper.Live(PLACE.folders), Certificates.Folder("/certificates"), Manage.Server(PLACE) } {
+        prepare()?
+        let access = std.json.encode(ClusterAccess { server: "https://127.0.0.1:6443", ca: "-----BEGIN CERTIFICATE-----", token: "token-of-the-cluster", address: "192.168.1.2" })
+        let refused = agent("connect", access)?
+        assert refused.code == "APPROVAL_NEEDED" && refused.next[0].action == "sudo nekyia connect"
+        assert read_access("/data").is_none()
+        // The token never goes to a server without encryption.
+        assert owner("connect", access.replace("https://", "http://"))?.code == "WRONG_USE"
+        let preview = asked("connect", access)
+        assert !preview.contains("token-of-the-cluster")
+        assert owner("connect", access)?.changed && read_access("/data").is_some()
+        assert owner("connect", access)?.effects.is_none()
+        Keeper.set_cluster_fault("Nothing answers at https://127.0.0.1:6443")
+        assert asked("status", "").contains("CLUSTER_UNREACHABLE")
+        for text in [asked("status", ""), asked("routes", ""), asked("doctor", ""), asked("report", "{\"with_names\":true}"), asked("undo", ""), std.sys.Fs.read_text("/data/changes.log")?] { assert !text.contains("token-of-the-cluster") }
+        assert agent("pause", "")?.changed && owner("connect", access.replace("6443", "6444"))?.code == "CHANGES_PAUSED"
+    }
+}
+
+test "only Nekyia can read the file with the token, from its first moment" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("nekyia-token-")?
+        defer dir.close() ?? ()
+        let path = "${dir.path()}/$CLUSTER_FILE"
+        for text in ["first", "second"] {
+            write_one(FileWrite { path: path.clone(), text: .Some(text.clone()) })?
+            assert std.sys.Fs.read_text(path)? == text && std.sys.Fs.lstat(path)?.mode.to_u32() & 0o777 == 0o600
+        }
+    }
+}

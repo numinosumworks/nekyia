@@ -1,0 +1,8 @@
+namespace proof
+
+test "a cut or strange start is never a name" {
+    assert read_hello([]) == .More
+    assert read_hello([22, 3, 1, 0, 5]) == .More
+    assert read_hello(b"GET / HTTP/1.1\r\n\r\n") == .Broken
+    assert read_hello([22, 3, 1, 0, 5, 1, 0, 0, 1, 0]) == .Broken
+}

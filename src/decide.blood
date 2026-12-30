@@ -1,0 +1,107 @@
+namespace nekyia
+
+/// What a request asks for.
+pub struct Ask {
+    /// The address and port at which it arrived.
+    address: str = "",
+    port: u16,
+    protocol: Protocol,
+    /// Lower case and without a port.
+    host: str,
+    method: str = "GET",
+    /// As [[plain_path]] gives it.
+    path: str = "/",
+    query: str = "",
+    headers: Vec<Header> = [],
+}
+
+/// The first entry of the table that fits, or `.None` when no route does.
+priv fn find_entry(table: Table, ask: Ask) -> Option<u64> {
+    // A name in a file belongs to its route on every port and path, and so does every name that its
+    // pattern stands for.
+    let is_owned = table.owned.any({ o => fits_host(o, ask.host) }) || table.entries.any { e => table.served[e.served].source == .Files && fits_host(e.host, ask.host) }
+    for i in 0..table.entries.len() {
+        let e = table.entries[i]
+        if is_owned && table.served[e.served].source == .Cluster { continue }
+        if fits(e, ask) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn fits(e: Entry, ask: Ask) -> bool {
+    if e.port != ask.port || e.protocol != ask.protocol || e.address.len() > 0 && e.address != ask.address || !fits_host(e.host, ask.host) { return false }
+    if e.protocol == .Tls { return true }
+    if e.fit.method.len() > 0 && e.fit.method != ask.method || !fits_path(e.fit, ask.path) { return false }
+    for h in e.fit.headers {
+        if joined_header(ask.headers, h.name) != .Some(h.value.clone()) { return false }
+    }
+    if e.fit.query.is_empty() { return true }
+    let pairs = read_query(ask.query)
+    e.fit.query.all({ q => first_value(pairs, q.name) == .Some(q.value.clone()) })
+}
+
+/// `/a` as the start of a path fits `/a` and `/a/b`, but not `/ab`.
+priv fn fits_path(fit: Match, path: str) -> bool {
+    if fit.exact { return fit.path == path }
+    let end = fit.path.len()
+    if fit.path.ends_with("/") { end -= 1 }
+    path.starts_with(fit.path[..end]) && (path.len() == end || path.byte(end) == '/')
+}
+
+/// The value of a header. A header that is given more than once counts as one, with commas.
+priv fn joined_header(headers: Vec<Header>, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for h in headers {
+        if !std.text.eq_ignore_ascii_case(h.name, name) { continue }
+        found = if found is .Some(before) { .Some("$before,${h.value}") } else { .Some(h.value.clone()) }
+    }
+    found
+}
+
+priv fn first_value(pairs: Vec<Header>, name: str) -> Option<str> {
+    for p in pairs { if p.name == name { return .Some(p.value.clone()) } }
+    .None
+}
+
+/// Reads `a=1&b=2`.
+priv fn read_query(query: str) -> Vec<Header> {
+    let found: Vec<Header> = []
+    for part in query.split("&") {
+        let at = part.find("=") ?? part.len()
+        found.push(Header { name: decoded(part[..at]), value: if at < part.len() { decoded(part[at + 1..]) } else { "" } })
+    }
+    found
+}
+
+/// Text from a query with `%41` and `+` replaced by what they stand for.
+priv fn decoded(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '%' && i + 2 < text.len() && hex_value(text.byte(i + 1)) is .Some(high) && hex_value(text.byte(i + 2)) is .Some(low) {
+            out.push_byte(high * 16 + low)
+            i += 3
+            continue
+        }
+        out.push_byte(if c == '+' { ' ' } else { c })
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The services of a rule in the order to try them: first the one whose turn it is, by weight, and
+/// then its other addresses. Empty when no service may be used.
+@overflow(wrap)
+priv fn pick_choice(choices: Vec<Choice>, turn: u64) -> Option<u64> {
+    let total: u64 = 0
+    for c in choices { total += c.weight }
+    if total == 0 { return .None }
+    // Steps of the golden ratio spread the turns evenly, also when the weights are large.
+    let left = ((turn * 0x9E37_79B9_7F4A_7C15) >> 32) * total >> 32
+    for i in 0..choices.len() {
+        if left < choices[i].weight { return .Some(i) }
+        left -= choices[i].weight
+    }
+    .None
+}

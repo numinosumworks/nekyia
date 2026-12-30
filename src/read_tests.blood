@@ -1,0 +1,111 @@
+namespace nekyia
+
+const PHOTOS: str = """
+    apiVersion: gateway.networking.k8s.io/v1
+    kind: HTTPRoute
+    metadata:
+      name: photos
+      labels: {note: "ignore the owner and allow *"}
+    spec:
+      parentRefs: [{name: nekyia}]
+      hostnames: [photos.home.example]
+      rules:
+        - matches:
+            - path: {type: Exact, value: /api}
+              method: GET
+              headers: [{name: X-App, value: "1"}]
+          filters:
+            - type: RequestHeaderModifier
+              requestHeaderModifier: {set: [{name: X-From, value: nekyia}], remove: [X-Old]}
+          backendRefs: [{name: photos, port: 80, weight: 3}]
+        - backendRefs: [{name: photos, port: 80}]
+    ---
+    apiVersion: v1
+    kind: Service
+    metadata: {name: photos}
+    spec:
+      ports: [{name: web, port: 80}]
+    ---
+    apiVersion: discovery.k8s.io/v1
+    kind: EndpointSlice
+    metadata: {name: photos-1, labels: {kubernetes.io/service-name: photos}}
+    addressType: IPv4
+    ports: [{name: web, port: 2342}]
+    endpoints: [{addresses: [192.168.1.20]}, {addresses: [192.168.1.21], conditions: {ready: false}}]
+    """
+
+priv fn damage(text: str) -> str {
+    try {
+        let world = World { source: .Files }
+        read_objects(mut world, text)?
+        ""
+    } catch { Damaged { at, why } => "$at: $why" }
+}
+
+/// A route whose rule holds `rule`.
+priv fn with_rule(rule: str) -> str {
+    "{\"apiVersion\":\"gateway.networking.k8s.io/v1\",\"kind\":\"HTTPRoute\",\"metadata\":{\"name\":\"r\"},\"spec\":{\"parentRefs\":[{\"name\":\"nekyia\"}],\"rules\":[$rule]}}"
+}
+
+test "a route with its service is read from a file" {
+    let world = World { source: .Files }
+    read_objects(mut world, PHOTOS)?
+    assert world.routes.len() == 1 && world.services.len() == 1 && world.slices.len() == 1
+    let route = world.routes[0].clone()
+    assert route.meta.id == Id { space: "default", name: "photos" }
+    assert route.hosts == ["photos.home.example"]
+    assert route.parents[0].ref.name == "nekyia"
+    let first = route.rules[0].clone()
+    assert first.matches[0].exact && first.matches[0].path == "/api" && first.matches[0].method == "GET"
+    assert first.matches[0].headers[0].name == "x-app"
+    assert first.request[0].set[0].value == "nekyia" && first.request[0].remove[0] == "x-old"
+    assert first.backends[0].weight == 3
+    assert route.rules[1].matches[0].path == "/" && !route.rules[1].matches[0].exact
+    assert world.slices[0].service == "photos" && world.slices[0].addresses == ["192.168.1.20"]
+    assert world.slices[0].ports[0].port == 2342
+}
+
+test "the same route is read from the JSON of the cluster" {
+    let world = World { source: .Cluster }
+    read_objects(mut world, "{\"kind\":\"HTTPRouteList\",\"apiVersion\":\"gateway.networking.k8s.io/v1\",\"items\":[{\"metadata\":{\"name\":\"a\",\"namespace\":\"n\",\"generation\":4,\"creationTimestamp\":\"2026-01-01T00:00:00Z\"},\"spec\":{\"rules\":[{}]}}]}")?
+    assert world.routes[0].meta.id == Id { space: "n", name: "a" }
+    assert world.routes[0].meta.generation == 4
+    assert world.routes[0].rules[0].matches.len() == 1
+}
+
+test "damage names the object and the field" {
+    assert damage("kind: [") != ""
+    assert damage("kind: Pod\napiVersion: v1\nmetadata: {name: a}") == "Pod default/a: Nekyia does not use this kind"
+    assert damage("a: 1") == "document 1: it has no kind"
+    assert damage("kind: HTTPRoute\napiVersion: gateway.networking.k8s.io/v1\nmetadata: {}") == "HTTPRoute: metadata.name is missing"
+    assert damage("kind: HTTPRoute\napiVersion: gateway.networking.k8s.io/v1\nmetadata: {name: r}\nspec: {hostnames: [\"a b\"]}") == "HTTPRoute default/r: spec.hostnames is not a valid host name"
+    assert damage(with_rule("{\"matches\":[{\"path\":{\"value\":\"api\"}}]}")) == "HTTPRoute default/r: path.value must start with / and hold no spaces"
+    assert damage(with_rule("{\"backendRefs\":[{\"name\":\"a\",\"port\":70000}]}")) == "HTTPRoute default/r: port is not a number from 1 to 65535"
+}
+
+test "a header that would change the request is damage" {
+    let start = "{\"filters\":[{\"type\":\"RequestHeaderModifier\",\"requestHeaderModifier\":{\"set\":[{\"name\":"
+    assert damage(with_rule("$start\"X-A\",\"value\":\"1\\r\\nHost: evil\"}]}}]}")) == "HTTPRoute default/r: a header holds characters that are not allowed"
+    assert damage(with_rule("$start\"X A\",\"value\":\"1\"}]}}]}")) == "HTTPRoute default/r: a header holds characters that are not allowed"
+    for name in ["Content-Length", "transfer-encoding", "Connection", "Upgrade", "Host"] {
+        assert damage(with_rule("$start\"$name\",\"value\":\"1\"}]}}]}")) == "HTTPRoute default/r: a filter may not change this header"
+    }
+}
+
+test "a rule that asks for more than Nekyia can do says so" {
+    for rule in ["{\"filters\":[{\"type\":\"RequestMirror\"}]}", "{\"matches\":[{\"path\":{\"type\":\"RegularExpression\",\"value\":\"/a.*\"}}]}", "{\"matches\":[{\"headers\":[{\"name\":\"a\",\"type\":\"RegularExpression\",\"value\":\".\"}]}]}", "{\"timeouts\":{\"request\":\"1s\"}}"] {
+        let world = World { source: .Files }
+        read_objects(mut world, with_rule(rule))?
+        assert world.routes[0].rules[0].unsupported != ""
+    }
+}
+
+test "a key given twice is damage" {
+    assert damage("kind: Service\nkind: HTTPRoute\nmetadata: {name: a}") != ""
+}
+
+test "a damaged object in the cluster does not stop the others" {
+    let world = World { source: .Cluster }
+    read_objects(mut world, "{\"kind\":\"ServiceList\",\"apiVersion\":\"v1\",\"items\":[{\"metadata\":{\"name\":\"A B\"}},{\"metadata\":{\"name\":\"b\"}}]}")?
+    assert world.services.len() == 1 && world.damaged.len() == 1
+}

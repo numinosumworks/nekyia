@@ -1,0 +1,34 @@
+namespace nekyia
+
+test "a wildcard in a certificate stands for one part" {
+    for (name, host, good) in [("a.home", "a.home", true), ("*.home", "a.home", true), ("*.home", "a.b.home", false), ("*.home", "home", false), ("*.home", ".home", false), ("a.home", "b.home", false), ("*.home", "ahome", false)] {
+        assert certificate_fits(name, host) == good
+    }
+}
+
+test "the exact name wins, and then the longest" {
+    let all: Vec<CertificateInfo> = [
+        CertificateInfo { path: "a", names: ["*.home"], not_after: 9 },
+        CertificateInfo { path: "b", names: ["x.home"], not_after: 1 },
+        CertificateInfo { path: "c", names: ["x.home"], not_after: 2 },
+    ]
+    assert best_certificate(all, "x.home") == .Some(2)
+    assert best_certificate(all, "y.home") == .Some(0)
+    assert best_certificate(all, "y.other") == .None
+}
+
+test "certificates are found in pairs" {
+    provide { std.sys.MemFs } {
+        for path in ["/c/a.crt", "/c/a.key", "/c/b.key", "/c/c.pem", "/c/d.pem", "/c/d.key", "/c/e/fullchain.pem", "/c/e/privkey.pem", "/c/f/tls.crt", "/c/f/tls.key", "/c/.g.crt", "/c/.g.key"] { put(path, "")? }
+        assert find_certificates("/c").map({ f => f.chain.clone() }) == ["/c/a.crt", "/c/d.pem", "/c/e/fullchain.pem", "/c/f/tls.crt"]
+        assert find_certificates("/nothing").is_empty()
+    }
+}
+
+test "public addresses are told apart from those at home" {
+    for home in ["127.0.0.1", "10.1.2.3", "172.16.0.1", "172.31.255.1", "192.168.1.5", "169.254.1.1", "100.64.0.1", "0.0.0.0"] { assert !is_public(home) }
+    for public in ["8.8.8.8", "172.32.0.1", "192.169.0.1", "100.128.0.1", "11.0.0.1"] { assert is_public(public) }
+    let table = "Main:\n  +-- 0.0.0.0/0 3 0 5\n     |-- 0.0.0.0\n        /0 universe UNICAST\n     |-- 192.168.1.5\n        /32 host LOCAL\n     |-- 8.8.4.4\n        /32 link UNICAST\n"
+    assert !has_public(table)
+    assert has_public("$table     |-- 203.0.113.9\n        /32 host LOCAL\n")
+}

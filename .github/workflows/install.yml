@@ -1,0 +1,129 @@
+name: install
+
+on:
+  pull_request:
+    paths: [src/**, install.sh, tools/install-test.py, tools/make-*.sh, tools/system.Dockerfile, .github/workflows/install.yml, package.lock]
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    name: install (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            sha256: 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
+            k3s: k3s
+            k3s_sha256: ad6b0a993104a25431e33689048daa021c446e0dbe084da22ab3efe4cea65107
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            sha256: 5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870
+            k3s: k3s-arm64
+            k3s_sha256: 01b36617b995c4f796072a711c52eb82631cb7340e0de07884b80ff6125118f0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Blood
+        env:
+          BLOOD_VERSION: 0.0.26
+          ARCH: ${{ matrix.arch }}
+          SHA256: ${{ matrix.sha256 }}
+        run: |
+          archive="$RUNNER_TEMP/blood.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/blood-$BLOOD_VERSION-linux-$ARCH.tar.gz"
+          echo "$SHA256  $archive" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/blood"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - name: Show versions
+        run: |
+          uname -m
+          blood --version
+          clang --version
+      - name: Make releases with a throwaway key
+        run: |
+          mkdir "$RUNNER_TEMP/releases"
+          tools/make-test-releases.sh "$RUNNER_TEMP/releases"
+      - name: Install, upgrade, break and remove it on each supported system
+        run: |
+          failed=
+          for system in debian:12 debian:13 ubuntu:24.04 ubuntu:26.04; do
+            echo "::group::$system"
+            docker build --quiet --build-arg "BASE=$system" --file tools/system.Dockerfile --tag nekyia-system tools
+            docker run --detach --name system --privileged --cgroupns=private --tmpfs /run --tmpfs /tmp nekyia-system
+            docker cp "$RUNNER_TEMP/releases" system:/releases
+            docker cp tools/install-test.py system:/install-test.py
+            # The test compares files before and after, so the start must be over.
+            timeout 120 sh -c 'until docker exec system systemctl is-system-running | grep -qE "^(running|degraded)$"; do sleep 1; done'
+            docker exec system python3 /install-test.py /releases || failed="$failed $system"
+            docker rm --force system
+            echo "::endgroup::"
+          done
+          [ -z "$failed" ] || { echo "failed on:$failed"; exit 1; }
+      - name: Get k3s
+        env:
+          K3S: https://github.com/k3s-io/k3s/releases/download/v1.37.4%2Bk3s1
+          FILE: ${{ matrix.k3s }}
+          SHA256: ${{ matrix.k3s_sha256 }}
+        run: |
+          mkdir "$RUNNER_TEMP/k3s"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/k3s/k3s" "$K3S/$FILE"
+          echo "$SHA256  $RUNNER_TEMP/k3s/k3s" | sha256sum -c -
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/k3s/install.sh" https://raw.githubusercontent.com/k3s-io/k3s/v1.37.4%2Bk3s1/install.sh
+          echo "ed01f89fd977bf20ac1516bbebf8370bf3ddbaa55dac8aba610956a4c78cc00b  $RUNNER_TEMP/k3s/install.sh" | sha256sum -c -
+          chmod 0755 "$RUNNER_TEMP/k3s/k3s"
+      - name: The same beside k3s on Debian 13, where Traefik comes back at the end
+        run: |
+          sudo modprobe -a overlay br_netfilter
+          docker build --quiet --build-arg BASE=debian:13 --file tools/system.Dockerfile --tag nekyia-system tools
+          # k3s keeps its images on a real disk, not on the layers of the container.
+          docker run --detach --name system --privileged --cgroupns=private --tmpfs /run --tmpfs /tmp --volume /var/lib/rancher --volume /var/lib/kubelet nekyia-system
+          docker cp "$RUNNER_TEMP/releases" system:/releases
+          docker cp tools/install-test.py system:/install-test.py
+          docker cp "$RUNNER_TEMP/k3s/k3s" system:/usr/local/bin/k3s
+          docker cp "$RUNNER_TEMP/k3s/install.sh" system:/k3s-install.sh
+          timeout 120 sh -c 'until docker exec system systemctl is-system-running | grep -qE "^(running|degraded)$"; do sleep 1; done'
+          # Some of GitHub's arm64 machines have a proxy of their own on this address and port.
+          docker exec --detach system python3 -c 'import socket, time; s = socket.create_server(("127.0.0.2", 443)); time.sleep(60)'
+          timeout 20 docker exec system sh -c 'until ss -Hltn "sport = :443" | grep -q 127.0.0.2; do sleep 0.2; done'
+          docker exec system python3 /install-test.py /releases --busy --port-used
+          timeout 90 docker exec system sh -c 'while ss -Hltn "sport = :443" | grep -q 127.0.0.2; do sleep 1; done'
+          docker exec system mount --make-rshared /
+          docker exec --env INSTALL_K3S_SKIP_DOWNLOAD=true system sh /k3s-install.sh
+          timeout 240 docker exec system sh -c 'until curl -s http://127.0.0.1 | grep -q "404 page not found"; do sleep 2; done' || {
+            docker exec system k3s kubectl get pods -A
+            docker exec system journalctl --unit=k3s --no-pager --lines=60
+            exit 1
+          }
+          docker exec system python3 /install-test.py /releases --busy --k3s
+          docker rm --force --volumes system
+      # Some of GitHub's arm64 machines have a proxy of their own on 127.0.0.2:443. It stays on, and Nekyia must refuse.
+      - name: The same on this machine
+        id: machine
+        run: |
+          sudo cp -r "$RUNNER_TEMP/releases" /releases
+          sudo chmod -R a+rX /releases
+          used=$(sudo ss -Hltnp 'sport = :443')
+          if [ -n "$used" ]; then
+            echo "::notice::Port 443 is used here, so this machine only shows that Nekyia refuses to install: $used"
+            sudo python3 tools/install-test.py /releases --busy --port-used
+          else
+            sudo python3 tools/install-test.py /releases --busy
+            echo "free=yes" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install k3s as a service
+        if: steps.machine.outputs.free == 'yes'
+        run: |
+          sudo install -m 0755 "$RUNNER_TEMP/k3s/k3s" /usr/local/bin/k3s
+          sudo INSTALL_K3S_SKIP_DOWNLOAD=true sh "$RUNNER_TEMP/k3s/install.sh"
+          timeout 240 sh -c 'until curl -s http://127.0.0.1 | grep -q "404 page not found"; do sleep 2; done'
+      - name: The same beside k3s on this machine
+        if: steps.machine.outputs.free == 'yes'
+        run: sudo python3 tools/install-test.py /releases --busy --k3s

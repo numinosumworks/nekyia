@@ -1,0 +1,205 @@
+namespace proof
+
+/// The most that waits for a side that does not take it.
+const ROOM: u64 = 65536
+
+linear struct Side {
+    fd: Option<std.os.Fd>,
+    /// What this side still has to be sent.
+    out: std.bytes.Bytes,
+    sent: u64,
+    connecting: bool,
+    /// This side will send nothing more.
+    ended: bool,
+    /// We told this side that nothing more comes.
+    told: bool,
+}
+
+linear struct Pair { client: Side, service: Side }
+
+priv fn new_side(move fd: Option<std.os.Fd>, connecting: bool) -> Side {
+    Side { fd, out: std.bytes.Bytes.new(), sent: 0, connecting, ended: false, told: false }
+}
+
+/// Runs `proof LISTEN HTTP_SERVICE TLS_SERVICE`, with addresses as `127.0.0.1:8080`.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let args = std.os.args()
+    try {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.parse(args[0])?, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        run(listener, std.sys.SocketAddr.parse(args[1])?, std.sys.SocketAddr.parse(args[2])?)?
+        0
+    } catch {
+        std.Malformed { .. } => 2,
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("failed: $path"); 1 },
+    }
+}
+
+priv fn run(listener: std.os.Fd, http_at: std.sys.SocketAddr, tls_at: std.sys.SocketAddr) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    let poll = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poll) ?? ()
+    std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    let pairs = Vec.new_linear<Pair>()
+    defer Vec.drain_with<Pair>(move pairs) { move p => close_pair(move p) }
+    let events: Vec<std.sys.PollEvent> = []
+    while true {
+        let _ = std.sys.Poll.wait(mut poll, mut events, .None)?
+        for e in events {
+            if e.token.raw == 0 {
+                let accepted = try std.sys.Net.accept_nonblocking(listener)
+                if move accepted is .Ok(fd) {
+                    let at = free_place(mut pairs)
+                    put(mut pairs[at].client.fd, move fd)
+                    if pairs[at].client.fd is .Some(kept) { std.sys.Poll.register_fd(mut poll, kept.borrow(), token(at, 0), std.sys.Interest.of(.Readable))? }
+                }
+                continue
+            }
+            let at = (e.token.raw - 2) / 2
+            try { step(mut poll, mut pairs[at], at, (e.token.raw - 2) % 2 == 1, http_at, tls_at)? } catch {
+                std.sys.IoError { kind, path } => {
+                    std.sys.Stdio.eprintln("closed $kind $path")
+                    drop_pair(mut pairs[at])
+                }
+            }
+        }
+    }
+}
+
+priv fn token(at: u64, side: u64) -> std.sys.Token { std.sys.Token { raw: at * 2 + 2 + side } }
+
+priv fn free_place(mut pairs: Vec<Pair>) -> u64 {
+    for i in 0..pairs.len_linear() { if pairs[i].client.fd.is_none() { return i } }
+    pairs.push_linear(Pair { client: new_side(.None, false), service: new_side(.None, false) })
+    pairs.len_linear() - 1
+}
+
+/// Moves what can be moved without waiting.
+priv fn step(mut poll: std.sys.Poller, mut p: Pair, at: u64, from_service: bool, http_at: std.sys.SocketAddr, tls_at: std.sys.SocketAddr) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError } {
+    if p.client.fd.is_none() { return }
+    if p.service.fd.is_none() {
+        read_into(mut p.client, mut p.service.out)?
+        let .Some(to) = choose(p.service.out.view_of(), http_at, tls_at) else {
+            if p.client.ended || p.service.out.len() >= ROOM { fail std.sys.IoError { kind: .Invalid, path: "start" } }
+            return
+        }
+        let started = std.sys.Net.connect_start(to)?
+        match move started {
+            .Connected { fd } => put(mut p.service.fd, move fd),
+            .InProgress { fd } => {
+                put(mut p.service.fd, move fd)
+                p.service.connecting = true
+            }
+        }
+        if p.service.fd is .Some(fd) { std.sys.Poll.register_fd(mut poll, fd.borrow(), token(at, 1), std.sys.Interest.of(.Writable))? }
+        if p.client.fd is .Some(fd) { std.sys.Poll.deregister_fd(mut poll, fd.borrow())? }
+        return
+    }
+    if p.service.connecting {
+        // Data from the client says nothing about the connection that is being made.
+        if !from_service { return }
+        if p.service.fd is .Some(fd) {
+            try { std.sys.Net.connect_finish(fd)? } catch { std.sys.IoError { kind: .WouldBlock, .. } => return, std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path } }
+        }
+        p.service.connecting = false
+    }
+    move_data(mut p.client, mut p.service)?
+    move_data(mut p.service, mut p.client)?
+    if p.client.told && p.service.told { fail std.sys.IoError { kind: .UnexpectedEof, path: "done" } }
+    watch(mut poll, p.client, p.service, token(at, 0))?
+    watch(mut poll, p.service, p.client, token(at, 1))?
+}
+
+priv fn choose(rx: [u8], http_at: std.sys.SocketAddr, tls_at: std.sys.SocketAddr) -> Option<std.sys.SocketAddr> needs { std.sys.Stdio } {
+    if rx.len() == 0 { return .None }
+    if rx[0] == 22 {
+        return match read_hello(rx) {
+            .Name(name) => {
+                std.sys.Stdio.eprintln("name $name")
+                .Some(tls_at)
+            }
+            .NoName | .Broken | .More => .None,
+        }
+    }
+    for i in 3..rx.len() { if rx[i] == '\n' && rx[i - 1] == '\r' && rx[i - 2] == '\n' { return .Some(http_at) } }
+    .None
+}
+
+priv fn put(mut place: Option<std.os.Fd>, move fd: std.os.Fd) needs { std.sys.Net } {
+    let old = std.mem.replace<Option<std.os.Fd>>(mut place, .Some(move fd))
+    if move old is .Some(was) { std.sys.Net.close_quiet(move was) }
+}
+
+/// Reads from `from` while `to` has room, and sends.
+priv fn move_data(mut from: Side, mut to: Side) needs { std.sys.Net } fails { std.sys.IoError } {
+    for _ in 0..4 {
+        if !from.ended && to.out.len() < ROOM { read_into(mut from, mut to.out)? }
+        if to.out.len() == 0 { break }
+        send_out(mut to)?
+        if to.out.len() > 0 { return }
+    }
+    if from.ended && to.out.len() == 0 && !to.told {
+        if to.fd is .Some(fd) { std.sys.Net.shutdown_write(fd) ?? () }
+        to.told = true
+    }
+}
+
+priv fn read_into(mut from: Side, mut into: std.bytes.Bytes) needs { std.sys.Net } fails { std.sys.IoError } {
+    if from.fd is .Some(fd) {
+        let n = try { std.sys.Net.recv_upto(fd, mut into, ROOM)? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return,
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        }
+        if n == 0 { from.ended = true }
+    }
+}
+
+priv fn send_out(mut to: Side) needs { std.sys.Net } fails { std.sys.IoError } {
+    if to.fd is .Some(fd) {
+        while to.sent < to.out.len() {
+            let n = try { std.sys.Net.send_from(fd, to.out, to.sent)? } catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => return,
+                std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+            }
+            to.sent += n
+        }
+        to.out.clear()
+        to.sent = 0
+    }
+}
+
+/// Asks to be told only about what can move. A side that asks for nothing is not watched.
+priv fn watch(mut poll: std.sys.Poller, side: Side, other: Side, tag: std.sys.Token) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let want = std.sys.Interest.empty()
+    if !side.ended && other.out.len() == 0 { want = want.with(.Readable) }
+    if side.out.len() > 0 { want = want.with(.Writable) }
+    if side.fd is .Some(fd) {
+        if want.is_empty() {
+            std.sys.Poll.deregister_fd(mut poll, fd.borrow())?
+        } else {
+            let changed = try std.sys.Poll.modify_fd(mut poll, fd.borrow(), tag, want)
+            if changed is .Err(_) { std.sys.Poll.register_fd(mut poll, fd.borrow(), tag, want)? }
+        }
+    }
+}
+
+priv fn drop_side(mut s: Side) needs { std.sys.Net } {
+    let old = std.mem.replace<Side>(mut s, new_side(.None, false))
+    close_side(move old)
+}
+
+priv fn close_side(move s: Side) needs { std.sys.Net } {
+    let Side { fd, .. } = move s
+    if move fd is .Some(open) { std.sys.Net.close_quiet(move open) }
+}
+
+priv fn drop_pair(mut p: Pair) needs { std.sys.Net } {
+    drop_side(mut p.client)
+    drop_side(mut p.service)
+}
+
+priv fn close_pair(move p: Pair) needs { std.sys.Net } {
+    let Pair { client, service } = move p
+    close_side(move client)
+    close_side(move service)
+}

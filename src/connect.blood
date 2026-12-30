@@ -1,0 +1,339 @@
+namespace nekyia
+
+/// The settings of k3s that only root can read. They also say where the cluster answers.
+const K3S_ACCESS: str = "/etc/rancher/k3s/k3s.yaml"
+/// The file that turns Traefik off. Only Nekyia writes it, and `uninstall` removes it.
+const TRAEFIK_OFF: str = "/etc/rancher/k3s/config.yaml.d/nekyia.yaml"
+const ACCOUNT_SPACE: str = "nekyia-system"
+/// How long k3s may take for one answer, and for a restart.
+const KUBECTL_NS: u64 = 30_000_000_000
+const RESTART_NS: u64 = 180_000_000_000
+
+/// Everything that `connect` makes in the cluster. The account can read routes and what belongs to
+/// them, and write only their status. It cannot read a Secret.
+const ACCOUNT: str = """
+apiVersion: v1
+kind: Namespace
+metadata: {name: nekyia-system}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: nekyia, namespace: nekyia-system}
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: Secret
+metadata: {name: nekyia, namespace: nekyia-system, annotations: {kubernetes.io/service-account.name: nekyia}}
+type: kubernetes.io/service-account-token
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: nekyia}
+rules:
+- {apiGroups: [gateway.networking.k8s.io], resources: [gatewayclasses, gateways, httproutes, tlsroutes, referencegrants], verbs: [get, list]}
+- {apiGroups: [gateway.networking.k8s.io], resources: [gatewayclasses/status, gateways/status, httproutes/status, tlsroutes/status], verbs: [patch]}
+- {apiGroups: [""], resources: [services, namespaces], verbs: [get, list]}
+- {apiGroups: [discovery.k8s.io], resources: [endpointslices], verbs: [get, list]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: nekyia}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: nekyia}
+subjects: [{kind: ServiceAccount, name: nekyia, namespace: nekyia-system}]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata: {name: nekyia}
+spec: {controllerName: numinosumworks.github.io/nekyia}
+"""
+
+@derive(std.Json)
+struct KubeMeta {
+    name: str = "",
+    @std.Json(rename: "namespace")
+    space: str = "",
+}
+
+@derive(std.Json)
+struct IngressRule { host: str = "" }
+
+@derive(std.Json)
+struct IngressSpec { rules: Vec<IngressRule> = [] }
+
+@derive(std.Json)
+struct Ingress { metadata: KubeMeta, spec: IngressSpec = IngressSpec {} }
+
+@derive(std.Json)
+struct IngressList { items: Vec<Ingress> }
+
+@derive(std.Json, Copy)
+struct BalancerPort { port: u64 }
+
+@derive(std.Json)
+struct BalancerSpec {
+    @std.Json(rename: "type")
+    kind: str = "",
+    ports: Vec<BalancerPort> = [],
+}
+
+@derive(std.Json)
+struct Balancer { metadata: KubeMeta, spec: BalancerSpec = BalancerSpec {} }
+
+@derive(std.Json)
+struct BalancerList { items: Vec<Balancer> }
+
+@derive(std.Json)
+struct NodeAddress {
+    @std.Json(rename: "type")
+    kind: str,
+    address: str,
+}
+
+@derive(std.Json)
+struct NodeStatus { addresses: Vec<NodeAddress> = [] }
+
+@derive(std.Json)
+struct Node { metadata: KubeMeta, status: NodeStatus = NodeStatus {} }
+
+@derive(std.Json)
+struct NodeList { items: Vec<Node> }
+
+@derive(std.Json)
+struct TokenSecret { data: Map<str, str> = Map.new() }
+
+/// Runs `k3s kubectl` and returns what it printed. Its own error is never passed on, because it can
+/// hold text of others.
+fn kubectl(args: Vec<str>) -> str needs { std.sys.Process } fails { Refused } {
+    let cmd = std.sys.command("k3s")
+    std.sys.arg(mut cmd, "kubectl")
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.timeout_ns = KUBECTL_NS
+    try { std.sys.Process.run(cmd)?.stdout } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => fail Refused { code: "CLUSTER_UNREACHABLE", cause: "k3s does not answer to kubectl ${args[0]}", next: [Step { action: "sudo k3s kubectl get nodes", needs: "owner" }] },
+    }
+}
+
+fn read_kubectl<T: std.Json>(args: Vec<str>) -> T needs { std.sys.Process } fails { Refused } {
+    let text = kubectl(args)?
+    std.json.decode<T>(text) catch { std.json.Bad { .. } => fail Refused { code: "CLUSTER_UNREACHABLE", cause: "k3s gave an answer to kubectl ${args[0]} ${args[1]} that cannot be read", next: [Step { action: "sudo k3s kubectl get nodes", needs: "owner" }] } }
+}
+
+fn has_traefik() -> bool needs { std.sys.Process } fails { Refused } {
+    kubectl(["get", "helmcharts.helm.cattle.io", "traefik", "--namespace=kube-system", "--ignore-not-found", "--output=name"])?.trim() != ""
+}
+
+/// What `connect` does to the cluster, in words.
+priv fn connect_lines(is_connected: bool, traefik: bool) -> Vec<str> needs { std.sys.Process } fails { Refused } {
+    let lines: Vec<str> = []
+    if !is_connected {
+        lines.push("Makes the account nekyia in the cluster. It can read Gateways, routes, services and namespaces, and write only the status of Gateways and routes. It cannot read Secrets")
+        lines.push("Nekyia serves the routes of the cluster whose Gateway has the class nekyia, inside the boundary")
+    }
+    if !traefik { return lines }
+    lines.push("Turns Traefik off, because it uses ports 80 and 443: writes $TRAEFIK_OFF with disable+: [traefik], and restarts k3s. Running services continue")
+    for i in read_kubectl<IngressList>(["get", "ingresses.networking.k8s.io", "--all-namespaces", "--output=json"])?.items {
+        let names = i.spec.rules.map({ r => if r.host == "" { "every name" } else { r.host.clone() } })
+        lines.push(shorten("The Ingress ${quoted("${i.metadata.space}/${i.metadata.name}")} stops working, for ${quoted(std.text.join(names, ", "))}. Nekyia does not serve Ingress routes", SHOWN_LENGTH))
+    }
+    lines.push("sudo nekyia uninstall turns Traefik on again")
+    lines
+}
+
+/// Other services that k3s puts on the ports of Nekyia. Their traffic would never reach it.
+fn port_warnings() -> Vec<str> needs { std.sys.Process } fails { Refused } {
+    let found: Vec<str> = []
+    for s in read_kubectl<BalancerList>(["get", "services", "--all-namespaces", "--output=json"])?.items {
+        if s.spec.kind != "LoadBalancer" || s.metadata.space == "kube-system" && s.metadata.name == "traefik" { continue }
+        for p in s.spec.ports { if p.port == 80 || p.port == 443 { found.push("The service ${quoted("${s.metadata.space}/${s.metadata.name}")} also uses port ${p.port} of this server, so Nekyia gets no traffic there") } }
+    }
+    found
+}
+
+/// The address of this server, as its node has it.
+fn node_address() -> str needs { std.sys.Process, std.sys.Fs } fails { Refused } {
+    let own = local_addresses(std.sys.Fs.read_text("/proc/net/fib_trie") ?? "")
+    for n in read_kubectl<NodeList>(["get", "nodes", "--output=json"])?.items {
+        for a in n.status.addresses { if a.kind == "InternalIP" && own.contains(a.address) { return a.address.clone() } }
+    }
+    fail Refused { code: "CLUSTER_NOT_SUITABLE", cause: "This server is not a node of the cluster, and only a node can reach its services", next: [Step { action: "install Nekyia on a server that runs k3s", needs: "owner" }] }
+}
+
+/// Makes the account and returns how to reach the cluster with it.
+fn make_account(server: str) -> ClusterAccess needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Refused } {
+    let address = node_address()?
+    // Only root can write to this folder, and nothing in the file is secret.
+    let file: str = "/run/nekyia-connect.yaml"
+    std.sys.write_text(file, ACCOUNT) catch { std.sys.IoError { .. } => fail cannot_change(file) }
+    defer std.sys.Fs.remove(file) ?? ()
+    let _ = kubectl(["apply", "--server-side", "--field-manager=nekyia", "--filename=$file"])?
+    for _ in 0..20 {
+        let secret = read_kubectl<TokenSecret>(["get", "secret", "nekyia", "--namespace=$ACCOUNT_SPACE", "--output=json"])?
+        if plain_of(secret, "token") is .Some(token) && plain_of(secret, "ca.crt") is .Some(ca) { return ClusterAccess { server: server.clone(), ca, token, address } }
+        std.sys.Clock.sleep(std.time.millis(500))
+    }
+    fail Refused { code: "CLUSTER_UNREACHABLE", cause: "The cluster gave no token for the account of Nekyia", next: [Step { action: "sudo nekyia connect", needs: "owner" }] }
+}
+
+fn plain_of(secret: TokenSecret, key: str) -> Option<str> {
+    let .Some(coded) = secret.data.lookup(key) else { return .None }
+    let bytes = std.enc.base64_decode_vec(coded, .Standard) catch { std.Malformed { .. } => return .None }
+    let text: Option<str> = try std.text.from_utf8(bytes)
+    text
+}
+
+/// Turns Traefik off and waits until it is gone.
+fn turn_traefik_off() needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Refused } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(TRAEFIK_OFF) ?? "/")?
+        std.sys.Fs.write_durable(TRAEFIK_OFF, std.bytes.of_str("# Written by sudo nekyia connect. sudo nekyia uninstall removes it.\ndisable+:\n  - traefik\n"), .Stable)?
+    } catch { std.sys.IoError { .. } => fail cannot_change(TRAEFIK_OFF) }
+    restart_k3s()?
+    let end = std.sys.Clock.now() + RESTART_NS
+    while std.sys.Clock.now() < end {
+        // While k3s starts, it does not answer.
+        if !(has_traefik() ?? true) { return }
+        std.sys.Clock.sleep(std.time.millis(2000))
+    }
+    fail Refused { code: "TRAEFIK_STILL_ON", cause: "k3s was started again, but did not remove Traefik", next: [Step { action: "sudo k3s kubectl get helmcharts --all-namespaces", needs: "owner" }] }
+}
+
+fn restart_k3s() needs { std.sys.Process } fails { Refused } {
+    let cmd = std.sys.command("systemctl")
+    for a in ["restart", "k3s"] { std.sys.arg(mut cmd, a) }
+    cmd.timeout_ns = RESTART_NS
+    let _ = std.sys.Process.run(cmd) catch { std.sys.IoError { .. } | std.sys.Nonzero { .. } => fail Refused { code: "TRAEFIK_STILL_ON", cause: "k3s cannot be started again", next: [Step { action: "sudo systemctl status k3s", needs: "owner" }] } }
+}
+
+/// Where the cluster answers, from the settings of k3s.
+fn k3s_server() -> str needs { std.sys.Fs } fails { Refused } {
+    let text = std.sys.Fs.read_text(K3S_ACCESS) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => fail Refused { code: "CLUSTER_NOT_SUITABLE", cause: "There is no k3s server here, because $K3S_ACCESS cannot be read", next: [Step { action: "install Nekyia on the server that runs k3s", needs: "owner" }] },
+    }
+    for line in text.lines() { if line.trim().starts_with("server: https://") { return line.trim()[8..].clone() } }
+    fail Refused { code: "CLUSTER_NOT_SUITABLE", cause: "$K3S_ACCESS does not say where the cluster answers", next: [Step { action: "sudo systemctl restart k3s", needs: "owner" }] }
+}
+
+/// Finds out with an empty preview whether Nekyia runs, who asks, and whether changes are possible now.
+/// Returns the refusal, or nothing.
+fn probe_connect(socket: str) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let probe = ClusterAccess { server: "https://127.0.0.1:1", ca: "-----BEGIN CERTIFICATE-----", token: "none" }
+    let (code, answer) = ask_tool(socket, ToolCall { tool: CONNECT, args: std.json.encode(probe) })
+    if code != 0 { answer } else { "" }
+}
+
+/// The part of the kind `kind` with this name in a configuration of kubectl.
+fn named_part(doc: yaml.Doc, root: yaml.NodeId, list: str, name: str, kind: str) -> yaml.NodeId fails { Unfit } {
+    for one in list_at(doc, root, list) {
+        if name == "" || text_at(doc, one, "name") != name { continue }
+        if child(doc, one, kind) is .Some(part) { return part }
+    }
+    fail Unfit { why: "it does not say which $kind to use" }
+}
+
+/// How to reach a cluster, from a configuration of kubectl. No reason may hold a part of the file,
+/// because that could be the token.
+fn access_in(text: str, folder: str) -> ClusterAccess needs { std.sys.Fs } fails { Unfit } {
+    let doc = try { yaml.parse_all_with(text, yaml.Options { allow_duplicate_keys: false, max_input_bytes: MAX_ROUTE_FILE, max_depth: 64, max_nodes: 100_000 })? } catch { yaml.Error { line, .. } => fail Unfit { why: "line $line is not valid YAML" } }
+    let .Some(root) = doc.doc_root(0) else { fail Unfit { why: "it is empty" } }
+    let context = named_part(doc, root, "contexts", text_at(doc, root, "current-context"), "context")?
+    let cluster = named_part(doc, root, "clusters", text_at(doc, context, "cluster"), "cluster")?
+    let user = named_part(doc, root, "users", text_at(doc, context, "user"), "user")?
+    let token = text_at(doc, user, "token")
+    if token == "" { fail Unfit { why: "it has no token, and Nekyia signs in with nothing else" } }
+    let coded = text_at(doc, cluster, "certificate-authority-data")
+    let file = text_at(doc, cluster, "certificate-authority")
+    if coded == "" && file == "" { fail Unfit { why: "it has no certificate of an authority, so the token could reach another server" } }
+    let ca: str = if coded != "" {
+        try { std.text.from_utf8(std.enc.base64_decode_vec(coded, .Standard)?)? } catch { std.Malformed { .. } => fail Unfit { why: "the certificate of the authority is damaged" } }
+    } else {
+        read_regular(if file.starts_with("/") { file } else { "$folder/$file" }) catch { std.sys.IoError { .. } | std.Malformed { .. } => fail Unfit { why: "the file with the certificate of the authority cannot be read" } }
+    }
+    let server = text_at(doc, cluster, "server")
+    if server.ends_with("/") { server = server[..server.len() - 1].clone() }
+    // The status of Gateways shows an address of this server, when the cluster runs here.
+    let host = if server.starts_with("https://") { until(server[8..], ":") } else { "" }
+    let is_here = !host.starts_with("127.") && local_addresses(std.sys.Fs.read_text("/proc/net/fib_trie") ?? "").contains(host)
+    let access = ClusterAccess { server, ca: ca.trim().clone(), token, address: if is_here { host } else { "" }, is_given: true }
+    if !is_usable(access) { fail Unfit { why: "its address must be https://NAME:PORT, and its authority a certificate in PEM" } }
+    access
+}
+
+/// Reads a file with a limit. A device or a pipe, which could go on forever, is refused.
+fn read_regular(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_regular_bounded(path, MAX_ROUTE_FILE)?.to_str()? }
+
+fn read_kube_config(file: str) -> ClusterAccess needs { std.sys.Fs } fails { Refused } {
+    try {
+        if std.sys.Fs.stat(file)?.len > MAX_ROUTE_FILE { fail Unfit { why: "it is larger than 1 MB" } }
+        access_in(read_regular(file)?, std.path.parent(file) ?? ".")?
+    } catch {
+        Unfit { why, .. } => fail not_usable(file, why),
+        std.sys.IoError { .. } | std.Malformed { .. } => fail not_usable(file, "it cannot be read"),
+    }
+}
+
+fn not_usable(file: str, why: str) -> Refused {
+    Refused { code: "CLUSTER_NOT_SUITABLE", cause: "The file ${quoted(file)} cannot be used: $why", next: [Step { action: "sudo nekyia connect --config FILE, with a kubectl configuration that has an address, an authority and a token", needs: "owner" }] }
+}
+
+/// Runs `sudo nekyia connect --config FILE`, for any cluster with the Gateway API. It changes nothing in
+/// the cluster. The running Nekyia decides who may do this, and makes the preview.
+fn connect_with(socket: str, file: str, confirm: str) -> str needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Refused } {
+    let command = "$CONNECT --config ${shell_word(file)}"
+    let answer = probe_connect(socket)
+    if answer == "" { answer = ask_tool(socket, ToolCall { tool: CONNECT, args: std.json.encode(read_kube_config(file)?), confirm: confirm.clone() }).1 }
+    let a = std.json.decode<ChangeAnswer>(answer) catch { std.json.Bad { .. } => return answer }
+    if a.code == "APPROVAL_NEEDED" {
+        a.next = [Step { action: "sudo nekyia $command", needs: "owner" }]
+        return std.json.encode(a)
+    }
+    if a.confirm == "" { return answer }
+    a.next = [Step { action: "$command --confirm ${a.confirm}", needs: "owner" }]
+    a.warnings.push("Use the token of an account that can do no more than docs/cluster-account.yaml says. Nekyia cannot check that, and it keeps the token")
+    a.warnings.push("This server must reach the pods of the cluster, as its nodes do")
+    std.json.encode(a)
+}
+
+/// Runs `sudo nekyia connect`. It works with the rights of whoever runs it, and only the running Nekyia decides
+/// whether that is the owner.
+fn connect_cluster(socket: str, confirm: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Refused } {
+    let refusal = probe_connect(socket)
+    if refusal != "" { return refusal }
+    let server = k3s_server()?
+    let status = std.json.decode<StatusReport>(ask_tool(socket, ToolCall { tool: "status" }).1) catch { std.json.Bad { .. } => fail not_safe() }
+    let versions = kubectl(["get", "customresourcedefinitions", "tlsroutes.gateway.networking.k8s.io", "--ignore-not-found", "--output=jsonpath={.spec.versions[*].name}"])?
+    if !versions.split(" ").contains("v1") { fail Refused { code: "CLUSTER_NOT_SUITABLE", cause: "The cluster has no Gateway API, or one that is too old", next: [Step { action: "update k3s to version 1.37 or newer", needs: "owner" }] } }
+    let traefik = has_traefik()?
+    let is_connected = status.cluster == "connected"
+    let effects = Effects { action: CONNECT, target: server.clone(), lines: connect_lines(is_connected, traefik)? }
+    let warnings = port_warnings()?
+    if effects.lines.is_empty() { return std.json.encode(ChangeAnswer { v: 1, ok: true, warnings }) }
+    if unless_confirmed(effects, warnings, CONNECT, confirm) is .Some(preview) { return preview }
+    if !is_connected {
+        let access = std.json.encode(make_account(server)?)
+        let (_, preview) = ask_tool(socket, ToolCall { tool: CONNECT, args: access.clone() })
+        let value = (std.json.decode<ChangeAnswer>(preview) catch { std.json.Bad { .. } => return preview }).confirm
+        // Without a value, Nekyia knows this account already, or says why not. Traefik stays on then.
+        if value != "" {
+            let (result, done) = ask_tool(socket, ToolCall { tool: CONNECT, args: access, confirm: value })
+            if result != 0 { return done }
+        } else if !(std.json.decode<AnyAnswer>(preview) ?? AnyAnswer { ok: false }).ok { return preview }
+    }
+    if traefik {
+        log_system(effects, "")
+        turn_traefik_off() catch { Refused { code, cause, until, next } => {
+            log_system(effects, "failed: $cause")
+            fail Refused { code, cause, until, next }
+        } }
+        log_system(effects, "done")
+    }
+    done_answer(effects, warnings)
+}
+
+fn run_connect(options: ToolOptions) -> (u8, str) needs { std.sys.Process, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WrongUse } {
+    let w = read_words(options.rest, ["--confirm", "--config"], [])?
+    if !w.plain.is_empty() { fail WrongUse {} }
+    let confirm = w.values.lookup("--confirm") ?? ""
+    let answer = try { if w.values.lookup("--config") is .Some(file) { connect_with(options.socket, file, confirm)? } else { connect_cluster(options.socket, confirm)? } } catch { Refused { code, cause, until, next } => refused(Refused { code, cause, until, next }) }
+    let is_ok = (std.json.decode<AnyAnswer>(answer) ?? AnyAnswer { ok: false }).ok
+    (if is_ok { 0 } else { 2 }, if options.json || !is_ok { answer } else { answer_text(CONNECT, answer, options.socket) ?? answer })
+}

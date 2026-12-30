@@ -1,0 +1,154 @@
+namespace nekyia
+
+/// How Nekyia reaches the cluster. Only its own user can read the file, and `token` is never shown.
+@derive(std.Json, std.Eq)
+@std.Json(deny_unknown_fields)
+pub struct ClusterAccess {
+    server: str,
+    /// The certificate of the authority of the cluster.
+    ca: str,
+    token: str,
+    /// The address of this server, for the status of Gateways.
+    @std.Json(omit_empty)
+    address: str = "",
+    /// It came with `connect --config`, so Nekyia did not make the account and never removes it.
+    is_given: bool = false,
+}
+
+const CLUSTER_FILE: str = "cluster.json"
+
+/// How to reach the cluster, or `.None` when there is none.
+fn read_access(data: str) -> Option<ClusterAccess> needs { std.sys.Fs } {
+    try { .Some(std.json.decode<ClusterAccess>(std.sys.Fs.read_text("$data/$CLUSTER_FILE")?)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => .None }
+}
+
+/// Checks what `connect` was given. Requests with the token must be encrypted.
+fn is_usable(a: ClusterAccess) -> bool {
+    a.server.starts_with("https://") && is_plain_server(a.server[8..]) && a.server.len() < 300 && a.ca.starts_with("-----BEGIN CERTIFICATE-----") && a.ca.len() < 65536
+        && a.token != "" && a.token.len() < 16384 && (a.address == "" || (try std.sys.IpAddr.parse(a.address)).is_ok())
+}
+
+/// Whether `text` is only a name or address, with or without a port.
+fn is_plain_server(text: str) -> bool {
+    let is_ipv6 = text.starts_with("[") && text.contains("]")
+    let name = if is_ipv6 { until(text[1..], "]") } else { until(text, ":") }
+    let rest = text[name.len() + if is_ipv6 { 2 } else { 0 }..].clone()
+    let is_name = if is_ipv6 { name.contains(":") && (try std.sys.IpAddr.parse(name)).is_ok() } else { has_parts(std.text.lower(name), 63) }
+    let port = if rest.starts_with(":") { std.num.parse_u64(rest[1..]) ?? 0 } else { 0 }
+    is_name && (rest == "" || port > 0 && port < 65536)
+}
+
+fn plan_connect(data: str, access: ClusterAccess) -> Plan needs { std.sys.Fs } {
+    let before = read_access(data)
+    let lines: Vec<str> = []
+    // The token has no place in a text that is shown or logged.
+    if before != .Some(access.clone()) { lines.push("Nekyia reads the routes of the cluster at ${access.server}, and reports there whether they are served") }
+    Plan { effects: Effects { action: CONNECT, target: access.server.clone(), lines }, writes: [FileWrite { path: "$data/$CLUSTER_FILE", text: .Some(std.json.encode(access)) }] }
+}
+
+/// Trusts only the authority of one cluster.
+priv layer ClusterRoots(ca: str): std.sys.TlsRoots {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str(ca)
+        .Pem { bytes }
+    }
+}
+
+/// Why the cluster cannot be used.
+struct Unreachable { why: str }
+
+/// The largest list that is read.
+const MAX_LIST: u64 = 16_777_216
+
+/// How often the cluster is asked, in milliseconds.
+/// shortcut: it reads every list each time, use `watch` for a cluster with thousands of objects.
+const ASK_MS: u64 = 3000
+
+/// Follows the cluster that the owner connected until the program stops.
+priv fn watch_cluster(folders: Folders) needs { Keeper, Hub, Certificates, Log, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    while !std.tasks.scope_cancelled() {
+        if read_access(folders.data) is .Some(access) {
+            provide { ClusterRoots(access.ca.clone()), http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_private_ips: true, max_idle_per_host: 1, max_idle_total: 1 }) } { follow_cluster(folders, access) }
+        }
+        std.sys.Clock.sleep(std.time.millis(1000))
+    }
+}
+
+/// Asks the cluster again and again, as long as the owner does not connect another one.
+priv fn follow_cluster(folders: Folders, access: ClusterAccess) needs { http.Client, Keeper, Hub, Certificates, Log, std.sys.Fs, std.sys.Clock } {
+    let missed: u64 = 0
+    while !std.tasks.scope_cancelled() && read_access(folders.data) == .Some(access.clone()) {
+        if read_pause(folders.data).is_none() {
+            let before = Keeper.cluster_fault()
+            try {
+                ask_cluster(folders, access)?
+                missed = 0
+                Keeper.set_cluster_fault("")
+                if before != "" { log_event(Event { event: "cluster reachable", about: access.server.clone() }) }
+            } catch { Unreachable { why } => {
+                missed += 1
+                // One lost answer is no fault. The next one comes in three seconds.
+                if missed > 1 && why != before {
+                    Keeper.set_cluster_fault(why)
+                    log_event(Event { event: "cluster not read", about: access.server.clone(), code: "CLUSTER_UNREACHABLE", cause: why.clone() })
+                }
+            } }
+        }
+        std.sys.Clock.sleep(std.time.millis(ASK_MS.to_i64()))
+    }
+}
+
+/// Reads everything once, uses it, and reports the status. Nothing changes when any list is missing.
+priv fn ask_cluster(folders: Folders, access: ClusterAccess) needs { http.Client, Keeper, Hub, Certificates, std.sys.Clock } fails { Unreachable } {
+    let cluster = Cluster {}
+    for k in cluster_kinds() {
+        let answer = send_to_cluster(access, k.path(), .None)?
+        if answer.status == 404 { fail Unreachable { why: "The cluster does not know ${k.kind}, so its Gateway API is missing or too old" } }
+        if answer.status != 200 { fail Unreachable { why: cluster_refusal(answer.status) } }
+        add_list(mut cluster, answer.body) catch { std.json.Bad { .. } => fail Unreachable { why: "The cluster gave a list of ${k.kind} that cannot be read" } }
+    }
+    try { Keeper.use_cluster(cluster.lists)? } catch { Damaged { at, why } => fail Unreachable { why: "The cluster gave objects that cannot be read, at $at: $why" } }
+    // What the status says is true when others read it.
+    wait_for_doors()
+    let known = Keeper.known()
+    if known.worlds.len() < 2 || known.cluster != cluster.lists { return }
+    let folder = folders.certificates.clone()
+    let names: Vec<str> = []
+    for c in Certificates.certificates() {
+        let parent = std.path.parent(c.path) ?? ""
+        if parent.starts_with("$folder/") { names.push(parent[folder.len() + 1..].clone()) }
+    }
+    let facts = StatusFacts { address: access.address.clone(), boundary: known.boundary.clone(), certificates: names }
+    for w in status_writes(cluster, known.worlds[1], known.table, facts, std.time.format_rfc3339(std.time.Timestamp { ns: std.sys.Clock.wall().ns / 1_000_000_000 * 1_000_000_000 })) {
+        let status = send_to_cluster(access, w.path, .Some(w.body.clone()))?.status
+        // Somebody else was faster, or it is gone. The next round looks again.
+        if status == 409 || status == 404 { continue }
+        if status != 200 { fail Unreachable { why: "The status of routes cannot be written. ${cluster_refusal(status)}" } }
+    }
+}
+
+priv fn cluster_refusal(status: u16) -> str {
+    if status == 401 || status == 403 { return "The cluster refuses the account of Nekyia, with status $status" }
+    "The cluster answers with status $status"
+}
+
+priv struct ClusterAnswer { status: u16, body: Vec<u8> }
+
+/// Reads what is at `path`, or changes it when there is a `patch`.
+priv fn send_to_cluster(access: ClusterAccess, path: str, patch: Option<str>) -> ClusterAnswer needs { http.Client } fails { Unreachable } {
+    try {
+        let request = http.ClientRequest.get("${access.server}$path")
+        if patch is .Some(body) { request = http.ClientRequest.patch("${access.server}$path?fieldManager=nekyia").with_header("Content-Type", "application/merge-patch+json")?.with_bytes_body(std.bytes.of_str(body)) }
+        let sent = request.with_bearer(access.token)?.with_timeout(http.ClientTimeout { connect_ms: 3000, headers_ms: 10_000, total_ms: 15_000, idle_ms: 5000 }).with_max_response_bytes(MAX_LIST)
+        let answer = http.Client.execute(sent)?
+        ClusterAnswer { status: answer.status, body: answer.bytes().to_vec() }
+    } catch {
+        http.ClientError.Request { kind, .. } => fail Unreachable { why: match kind {
+            .Tls { .. } => "The cluster has another certificate than when it was connected",
+            _ => "Nothing answers at ${access.server}",
+        } },
+        http.ClientError.Response { .. } => fail Unreachable { why: "The cluster gave an answer that cannot be read" },
+        _ => fail Unreachable { why: "The token of the cluster cannot be sent" },
+    }
+}

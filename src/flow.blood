@@ -1,0 +1,426 @@
+namespace nekyia
+
+/// The most that waits in one direction.
+const ROOM: u64 = 32768
+
+/// Where a request or an encrypted connection goes.
+pub enum Way {
+    Pass { route: str, service: str, targets: Vec<std.sys.SocketAddr>, request: Vec<HeaderChange>, answer: Vec<HeaderChange> },
+    Redirect { to: Redirect, prefix: str },
+    Fault { fault: Fault },
+}
+
+/// Why something did not reach a service. The visitor sees only `status`.
+@derive(std.Json, std.JsonSchema)
+pub struct Fault {
+    status: u64,
+    code: str,
+    cause: str,
+    route: str = "",
+    service: str = "",
+}
+
+/// A fault with the request it is about.
+@derive(std.Json, std.JsonSchema)
+pub struct FaultRecord { number: str, time: str, host: str, method: str, path: str, fault: Fault }
+
+/// Everything the traffic needs from the rest of Nekyia.
+pub shareable service Gate {
+    fn decide(ask: Ask) -> Way;
+    /// Whether Nekyia itself may open encrypted connections to `host` here.
+    fn may_open(address: str, port: u16, host: str) -> bool;
+    /// Saves a fault, and returns its number.
+    fn save_fault(host: str, method: str, path: str, fault: Fault) -> str;
+    /// Says whether a service took a connection.
+    fn heard(target: std.sys.SocketAddr, answered: bool);
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Stage {
+    /// Waits for a request, or for the first message of an encrypted connection.
+    Start,
+    /// Needs a connection to `targets[tried]`.
+    Connect,
+    Passing,
+    /// Both sides send whatever they want.
+    Tunnel,
+    /// Needs Nekyia to open the encryption.
+    Open,
+    /// Sends what waits for the visitor, and then closes.
+    Last,
+    /// Closes at once.
+    Gone,
+}
+
+/// One connection of a visitor, without the network: data goes in and comes out in four buffers.
+pub struct Flow {
+    address: str,
+    port: u16,
+    /// The door is for encrypted connections, and this one was not opened.
+    sealed: bool,
+    /// The visitor sees `https`.
+    secure: bool = false,
+    from_client: std.bytes.Bytes,
+    to_client: std.bytes.Bytes,
+    from_service: std.bytes.Bytes,
+    to_service: std.bytes.Bytes,
+    client_ended: bool = false,
+    service_ended: bool = false,
+    stage: Stage = .Start,
+    request: Option<Request> = .None,
+    request_body: Body = .None,
+    answer_body: Body = .None,
+    /// The start of the answer was sent.
+    answered: bool = false,
+    in_chunks: bool = false,
+    keep: bool = false,
+    route: str = "",
+    service: str = "",
+    targets: Vec<std.sys.SocketAddr> = [],
+    tried: u64 = 0,
+    changes: Vec<HeaderChange> = [],
+    /// The connection to the service is no longer needed.
+    release: bool = false,
+    /// The name an encrypted connection asks for.
+    name: str = "",
+}
+
+pub fn Flow.new(address: str, port: u16, sealed: bool) -> Flow {
+    Flow { address: address.clone(), port, sealed, from_client: std.bytes.Bytes.new(), to_client: std.bytes.Bytes.new(), from_service: std.bytes.Bytes.new(), to_service: std.bytes.Bytes.new() }
+}
+
+/// Does everything that can be done with the data that is there.
+priv fn advance(mut f: Flow) needs { Gate } {
+    while step_flow(mut f) {}
+}
+
+/// Does one thing, and returns whether there may be more to do.
+priv fn step_flow(mut f: Flow) -> bool needs { Gate } {
+    match f.stage {
+        .Start => if f.sealed { start_sealed(mut f) } else { start_request(mut f) },
+        .Passing => pass(mut f),
+        .Tunnel => {
+            let moved = move_all(mut f.from_client, mut f.to_service)
+            move_all(mut f.from_service, mut f.to_client) || moved
+        }
+        .Connect | .Open | .Last | .Gone => false,
+    }
+}
+
+priv fn move_all(mut from: std.bytes.Bytes, mut to: std.bytes.Bytes) -> bool {
+    if from.len() == 0 || to.len() >= ROOM { return false }
+    to.push_bytes(from)
+    from.clear()
+    true
+}
+
+/// Reads the name in the first message of an encrypted connection.
+priv fn start_sealed(mut f: Flow) -> bool needs { Gate } {
+    match read_hello(f.from_client) {
+        .More => {
+            if f.client_ended || f.from_client.len() > ROOM { f.stage = .Gone }
+            return false
+        }
+        // Something else than an encrypted connection.
+        .Broken => {
+            f.stage = .Gone
+            return false
+        }
+        .NoName => {}
+        // Outside ASCII, some letters become others in lower case.
+        .Name(name) => f.name = if std.bytes.of_str(name).any({ b => b > 127 }) { "?" } else { std.text.lower(name) },
+    }
+    let way: Way = if f.name.len() > 0 && !is_host_name(f.name) { .Fault { fault: Fault { status: 400, code: "NO_ROUTE", cause: "The name is not valid" } } } else { Gate.decide(Ask { address: f.address.clone(), port: f.port, protocol: .Tls, host: f.name.clone() }) }
+    if way is .Pass { route, service, targets, .. } {
+        f.route = route.clone()
+        f.service = service.clone()
+        f.targets = targets.clone()
+        f.stage = .Connect
+        return true
+    }
+    if Gate.may_open(f.address, f.port, f.name) {
+        f.stage = .Open
+        return true
+    }
+    if way is .Fault { fault } { let _ = Gate.save_fault(f.name, "", "", fault) }
+    // The official tests expect that the connection just closes, without an alert.
+    f.stage = .Last
+    true
+}
+
+/// Nekyia opened the encryption, so requests follow.
+priv fn opened_flow(mut f: Flow) {
+    f.sealed = false
+    f.secure = true
+    f.stage = .Start
+}
+
+/// Nekyia cannot open the encryption, because it has no certificate for the name.
+priv fn not_opened(mut f: Flow) needs { Gate } {
+    let _ = Gate.save_fault(f.name, "", "", Fault { status: 0, code: "CERTIFICATE_INVALID", cause: "There is no certificate in use for this name" })
+    f.stage = .Last
+}
+
+priv fn start_request(mut f: Flow) -> bool needs { Gate } {
+    // A visitor that does not read its answers gets no more of them.
+    if f.to_client.len() >= ROOM { return false }
+    if f.from_client.len() == 0 {
+        if f.client_ended { f.stage = .Last }
+        return false
+    }
+    match read_request(f.from_client) {
+        .More => {
+            if f.client_ended { f.stage = .Last }
+            false
+        }
+        .Bad { status, why } => {
+            f.request = .None
+            fault_page(mut f, Fault { status, code: "BAD_REQUEST", cause: "The request was refused, because $why" })
+            true
+        }
+        .Whole { request, end } => {
+            f.from_client.consume(end)
+            begin_request(mut f, request.clone())
+            true
+        }
+    }
+}
+
+priv fn begin_request(mut f: Flow, move r: Request) needs { Gate } {
+    if f.secure && r.host != f.name {
+        f.keep = false
+        f.request = .Some(r)
+        fault_page(mut f, Fault { status: 421, code: "BAD_REQUEST", cause: "The encryption was made for another name than the request" })
+        return
+    }
+    let ask = Ask { address: f.address.clone(), port: f.port, protocol: if f.secure { .Https } else { .Http }, host: r.host.clone(), method: r.method.clone(), path: plain_path(r.path) ?? "/", query: if r.query.len() > 0 { r.query[1..].clone() } else { "" }, headers: r.headers.clone() }
+    let way = Gate.decide(ask)
+    f.request_body = r.body.clone()
+    f.answered = false
+    f.keep = r.keep_alive
+    f.tried = 0
+    f.request = .Some(r.clone())
+    match way {
+        .Pass { route, service, targets, request, answer } => {
+            f.route = route.clone()
+            f.service = service.clone()
+            f.targets = targets.clone()
+            f.changes = answer.clone()
+            write_request(mut f.to_service, r, request, f.secure)
+            f.stage = .Connect
+        }
+        .Redirect { to, prefix } => {
+            let place = redirect_place(r, to, prefix, f.port, f.secure)
+            own_answer(mut f, to.status.to_u64(), "Location: $place\r\n", "")
+        }
+        .Fault { fault } => fault_page(mut f, fault),
+    }
+}
+
+/// The full address to which a visitor is sent.
+priv fn redirect_place(r: Request, to: Redirect, prefix: str, port: u16, secure: bool) -> str {
+    let scheme: str = if to.scheme.len() > 0 { to.scheme.clone() } else if secure { "https" } else { "http" }
+    let host = if to.host.len() > 0 { to.host.clone() } else { r.host.clone() }
+    let usual: u16 = if scheme == "https" { 443 } else { 80 }
+    let at = if to.port is .Some(p) { p } else if to.scheme.len() > 0 { usual } else { port }
+    let path = r.path.clone()
+    if to.path is .Some(new) {
+        path = new.clone()
+        if to.prefix {
+            let old = plain_path(r.path) ?? "/"
+            let end = prefix.len()
+            if prefix.ends_with("/") { end -= 1 }
+            let rest = old[end..].clone()
+            let start = new.clone()
+            if start.ends_with("/") { start = start[..start.len() - 1].clone() }
+            path = "$start$rest"
+        }
+        if !path.starts_with("/") { path = "/$path" }
+    }
+    "$scheme://$host${if at == usual { "" } else { ":$at" }}$path${r.query}"
+}
+
+/// Answers the visitor without a service.
+priv fn own_answer(mut f: Flow, status: u64, headers: str, page: str) {
+    // Data of the request that was not read would be taken for the next request.
+    let keep = f.keep && f.request_body is .None
+    let only_start = if f.request is .Some(r) { r.method == "HEAD" } else { false }
+    f.to_client.push_str("HTTP/1.1 $status ${reason_of(status)}\r\n${headers}Content-Length: ${page.len()}\r\n${if keep { "" } else { "Connection: close\r\n" }}\r\n")
+    if !only_start { f.to_client.push_str(page) }
+    end_request(mut f, keep)
+}
+
+priv fn reason_of(status: u64) -> str {
+    match status {
+        301 => "Moved Permanently", 302 => "Found", 303 => "See Other", 307 => "Temporary Redirect", 308 => "Permanent Redirect",
+        400 => "Bad Request", 404 => "Not Found", 421 => "Misdirected Request", 431 => "Request Header Fields Too Large", 500 => "Internal Server Error",
+        501 => "Not Implemented", 502 => "Bad Gateway", 503 => "Service Unavailable", 505 => "HTTP Version Not Supported",
+        _ => "Error",
+    }
+}
+
+/// A page that says nothing about the network. The number leads the owner to the details.
+priv fn fault_page(mut f: Flow, fault: Fault) needs { Gate } {
+    let (host, method, path): (str, str, str) = if f.request is .Some(r) { (r.host.clone(), r.method.clone(), r.path.clone()) } else { ("", "", "") }
+    if f.request.is_none() { f.keep = false }
+    let number = Gate.save_fault(host, method, path, fault)
+    let text: str = if fault.status == 404 { "There is nothing here." } else if fault.status < 500 { "This request is not valid." } else { "This does not work right now." }
+    let page = "<!doctype html>\n<html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>$text</title>\n<body style=\"font:1.1rem system-ui;margin:20vh auto;max-width:30rem;padding:0 1rem\"><h1 style=\"font-size:1.5rem\">$text</h1><p>Number: $number</p></body></html>\n"
+    own_answer(mut f, fault.status, "Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\n", page)
+}
+
+/// Makes the connection ready for the next request, or lets it end.
+priv fn end_request(mut f: Flow, keep: bool) {
+    // New buffers, because a visitor that waits for its next request must not hold much memory.
+    f.to_service = std.bytes.Bytes.new()
+    f.from_service = std.bytes.Bytes.new()
+    if f.from_client.len() == 0 { f.from_client = std.bytes.Bytes.new() }
+    f.service_ended = false
+    f.release = true
+    f.request = .None
+    f.request_body = .None
+    f.answer_body = .None
+    f.targets = []
+    f.changes = []
+    f.stage = if keep { .Start } else { .Last }
+}
+
+/// The connection to `targets[tried]` is there.
+priv fn reached(mut f: Flow) needs { Gate } {
+    Gate.heard(f.targets[f.tried], true)
+    if !f.sealed {
+        f.stage = .Passing
+        return
+    }
+    f.to_service.push_bytes(f.from_client)
+    f.from_client.clear()
+    f.stage = .Tunnel
+}
+
+/// The connection to `targets[tried]` cannot be made, or takes too long.
+priv fn not_reached(mut f: Flow) needs { Gate } {
+    if f.tried < f.targets.len() { Gate.heard(f.targets[f.tried], false) }
+    f.tried += 1
+    if f.tried < f.targets.len() { return }
+    let fault = Fault { status: 502, code: "SERVICE_UNREACHABLE", cause: "The service does not take connections", route: f.route.clone(), service: f.service.clone() }
+    if f.sealed {
+        let _ = Gate.save_fault(f.name, "", "", fault)
+        f.stage = .Gone
+        return
+    }
+    fault_page(mut f, fault)
+}
+
+/// The data does not follow the rules.
+@derive(Copy)
+priv struct BadData {}
+
+/// Moves data from `from` to `to`, and makes `body` `.None` when all of it has passed. Returns whether
+/// anything happened.
+priv fn move_body(mut body: Body, mut from: std.bytes.Bytes, mut to: std.bytes.Bytes, in_chunks: bool) -> bool fails { BadData } {
+    if body is .None || from.len() == 0 || to.len() >= ROOM { return false }
+    let data = std.bytes.Bytes.new()
+    let used: u64 = 0
+    let done = false
+    match body {
+        .None => {}
+        .Length(left) => {
+            used = std.num.min(left, from.len())
+            data.push_bytes(from.view_of()[..used])
+            done = used == left
+            if !done { body = .Length(left - used) }
+        }
+        .Chunked { decoder } => {
+            let d = decoder
+            used = d.feed(from, mut data) catch { http.BadReply { .. } => fail BadData {} }
+            done = d.is_done()
+            if !done { body = .Chunked { decoder: d } }
+        }
+        .UntilEnd => {
+            used = from.len()
+            data.push_bytes(from)
+        }
+    }
+    // The size of one piece never fills the buffer, so this one never becomes readable.
+    if used == 0 && from.len() >= ROOM { fail BadData {} }
+    from.consume(used)
+    if data.len() > 0 {
+        if in_chunks {
+            to.push_hex(data.len(), 0, .Lower)
+            to.push_str("\r\n")
+        }
+        to.push_bytes(data)
+        if in_chunks { to.push_str("\r\n") }
+    }
+    if done {
+        body = .None
+        if in_chunks { to.push_str("0\r\n\r\n") }
+    }
+    used > 0
+}
+
+/// Moves one request and its answer.
+priv fn pass(mut f: Flow) -> bool needs { Gate } {
+    let to_chunks = f.request_body is .Chunked { .. }
+    let moved = move_body(mut f.request_body, mut f.from_client, mut f.to_service, to_chunks) catch {
+        BadData { .. } => {
+            // The service must not take half a request for a whole one, so its connection ends.
+            f.keep = false
+            if f.answered { f.stage = .Gone } else { fault_page(mut f, Fault { status: 400, code: "BAD_REQUEST", cause: "The data of the request does not follow the rules", route: f.route.clone(), service: f.service.clone() }) }
+            return true
+        }
+    }
+    if !f.answered { return start_answer(mut f) || moved }
+    if move_body(mut f.answer_body, mut f.from_service, mut f.to_client, f.in_chunks) catch { BadData { .. } => {
+        f.stage = .Gone
+        return true
+    } } { moved = true }
+    if f.service_ended && f.from_service.len() == 0 && !(f.answer_body is .None) {
+        // Without its proper end, the visitor sees that the answer was cut off.
+        if !(f.answer_body is .UntilEnd) {
+            f.stage = .Gone
+            return true
+        }
+        if f.in_chunks { f.to_client.push_str("0\r\n\r\n") }
+        f.answer_body = .None
+    }
+    if f.answer_body is .None {
+        end_request(mut f, f.keep)
+        return true
+    }
+    moved
+}
+
+/// Reads the start of the answer. Returns whether there was one.
+priv fn start_answer(mut f: Flow) -> bool needs { Gate } {
+    if f.to_client.len() >= ROOM { return false }
+    let .Some(r) = f.request.clone() else { return false }
+    let bad = Fault { status: 502, code: "SERVICE_UNREACHABLE", cause: "The service closed the connection without an answer", route: f.route.clone(), service: f.service.clone() }
+    match read_answer(f.from_service, r.method) {
+        .More => {
+            if !f.service_ended { return false }
+            fault_page(mut f, bad)
+        }
+        .Bad => fault_page(mut f, Fault { cause: "The answer of the service does not follow the rules of HTTP", ..bad }),
+        .Whole { answer, end } => {
+            if answer.status == 101 && !(r.websocket && answer.websocket) {
+                fault_page(mut f, Fault { cause: "The service changed the protocol without being asked", ..bad })
+                return true
+            }
+            f.from_service.consume(end)
+            if answer.status < 200 {
+                // An old visitor does not know these.
+                if !r.is_old { write_answer(mut f.to_client, answer, f.changes, r.method, r.is_old, true) }
+                if answer.status == 101 { f.stage = .Tunnel }
+                return true
+            }
+            f.answered = true
+            // The rest of the request would be taken for the next one.
+            f.keep = f.keep && f.request_body is .None
+            f.answer_body = answer.body.clone()
+            f.in_chunks = !r.is_old && answer.length.len() == 0 && (answer.body is .Chunked { .. } || answer.body is .UntilEnd)
+            write_answer(mut f.to_client, answer, f.changes, r.method, r.is_old, f.keep)
+        }
+    }
+    true
+}

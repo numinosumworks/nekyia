@@ -1,0 +1,216 @@
+namespace nekyia
+
+/// What the keeper knows, for the tools.
+pub struct Known {
+    boundary: Vec<Allowed> = [],
+    /// Why the boundary could not be read, or empty. Then the last working one stays.
+    boundary_fault: str = "",
+    files: Vec<UsedFile> = [],
+    faults: Vec<FileFault> = [],
+    /// The files, and then the cluster, if there is one.
+    worlds: Vec<World> = [],
+    cluster: Vec<ClusterList> = [],
+    /// Why the cluster cannot be read, or empty. Then its saved routes stay in use.
+    cluster_fault: str = "",
+    /// Addresses for Gateways of the cluster, and which Gateway has which.
+    pool: Vec<str> = [],
+    given: Vec<(Id, str)> = [],
+    table: Table = Table {},
+    /// Whether the files were read once.
+    is_loaded: bool = false,
+    /// Which files Nekyia wrote again, and when, on the clock that nobody can set.
+    repairs: Vec<(str, u64)> = [],
+}
+
+/// The Gateway of the boundary, which routes made by Nekyia name as their parent.
+fn Known.gateway_id(k: Known) -> Id {
+    if k.worlds.is_empty() || k.worlds[0].gateways.is_empty() { return Id { space: "default", name: "nekyia" } }
+    k.worlds[0].gateways[0].meta.id.clone()
+}
+
+/// How often the same file is repaired in an hour. The next time, it is only reported.
+const REPAIRS_AN_HOUR: u64 = 2
+
+fn is_repair_stopped(k: Known, path: str) -> bool { k.repairs.filter({ r => r.0 == path }).len() >= REPAIRS_AN_HOUR }
+
+/// Writes a damaged file that only Nekyia writes again from its last working version.
+fn repair_files(folders: Folders, mut k: Known, mut loaded: Loaded) needs { Log, std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    k.repairs.retain { r => now - r.1 < HOUR }
+    let left: Vec<FileFault> = []
+    for f in loaded.faults {
+        let text = loaded.files.get_cloned(loaded.files.find_index({ u => u.path == f.path }) ?? std.u64.MAX)
+        if f.kept && f.path.starts_with("${folders.data}/routes/") && !is_repair_stopped(k, f.path) && text is .Some(good) {
+            if (try std.sys.Fs.write_durable(f.path, std.bytes.of_str(good.text), .Stable)).is_ok() {
+                k.repairs.push((f.path.clone(), now))
+                log_event(Event { event: "route file repaired", about: f.path.clone(), code: "ROUTE_FILE_DAMAGED", cause: f.why.clone() })
+                continue
+            }
+        }
+        left.push(f.clone())
+    }
+    loaded.faults = left
+}
+
+/// Keeps the routes: reads them, saves the last working version, and gives them to the traffic.
+pub shareable service Keeper {
+    /// Loads what was in use before, so that traffic flows at once.
+    fn start();
+    /// Looks whether anything changed, and uses it.
+    fn refresh();
+    /// Uses what was read from the cluster.
+    fn use_cluster(lists: Vec<ClusterList>) fails { Damaged };
+    /// Says why the cluster cannot be read, or nothing when it can.
+    fn set_cluster_fault(why: str);
+    fn cluster_fault() -> str;
+    /// Gives each Gateway of the cluster an address of its own.
+    fn set_pool(addresses: Vec<str>);
+    fn known() -> Known;
+}
+
+pub layer Keeper.Live(folders: Folders): Keeper needs { Hub, Log, std.sys.Fs, std.sys.Clock } {
+    let state: Shared<Mutex<Known>> = Shared.new_mutex<Known>(Known {})
+    defer free_known(move state)
+
+    fn start() {
+        Shared.with_mutex<Known, ()>(state) { mut k =>
+            k.files = read_used(folders)
+            let lists = read_cluster(folders)
+            // Nothing is served from a copy that cannot be read. The cluster has it still.
+            if !lists.is_empty() { add_cluster(mut k, lists) ?? () }
+            refresh_known(folders, mut k)
+        }
+    }
+
+    fn use_cluster(lists: Vec<ClusterList>) fails { Damaged } {
+        let fault = Shared.with_mutex<Known, Option<Damaged>>(state) { mut k => (try use_lists(folders, mut k, lists)).err() }
+        if fault is .Some(f) { fail f }
+    }
+
+    fn cluster_fault() -> str { Shared.with_mutex<Known, str>(state) { mut k => k.cluster_fault.clone() } }
+
+    fn set_cluster_fault(why: str) {
+        Shared.with_mutex<Known, ()>(state) { mut k => k.cluster_fault = why.clone() }
+    }
+
+    fn set_pool(addresses: Vec<str>) { Shared.with_mutex<Known, ()>(state) { mut k => k.pool = addresses.clone() } }
+
+    fn refresh() { Shared.with_mutex<Known, ()>(state) { mut k => refresh_known(folders, mut k) } }
+
+    fn known() -> Known { Shared.with_mutex<Known, Known>(state) { mut k => k.clone() } }
+}
+
+priv fn free_known(move state: Shared<Mutex<Known>>) { Shared.release_mutex<Known>(move state) }
+
+priv fn refresh_known(folders: Folders, mut k: Known) needs { Hub, Log, std.sys.Fs, std.sys.Clock } {
+    let paused = read_pause(folders.data).is_some()
+    // During the stop, only a start needs the routes, and then the saved ones count.
+    if paused && k.is_loaded { return }
+    let boundary = k.boundary.clone()
+    let fault: str = ""
+    let before: Vec<Gateway> = k.worlds.get_cloned(0).map({ move w => w.gateways.clone() }) ?? []
+    let gateways = before.clone()
+    try {
+        gateways = read_boundary(folders)?
+        boundary = boundary_of(gateways)
+    } catch { Damaged { at, why } => fault = "$at: $why" }
+    let loaded = if paused { load_used(k.files) } else { load_files(folders, k.files) }
+    if !paused { repair_files(folders, mut k, mut loaded) }
+    let same = gateways == before && boundary == k.boundary && fault == k.boundary_fault && loaded.files == k.files && loaded.faults == k.faults
+    if same && k.is_loaded { return }
+    if loaded.files != k.files {
+        try { save_used(folders, loaded.files)? } catch { std.sys.IoError { path, .. } => log_event(Event { event: "routes not saved", about: path.clone(), code: "STORE_FAILED" }) }
+    }
+    for f in loaded.faults { if !k.faults.contains(f) { log_event(Event { event: "route file not used", about: f.path.clone(), code: "ROUTE_FILE_DAMAGED", cause: "${f.at}: ${f.why}" }) } }
+    if fault.len() > 0 && fault != k.boundary_fault { log_event(Event { event: "boundary not used", about: "gateway.yaml", code: "BOUNDARY_DAMAGED", cause: fault.clone() }) }
+    let world = loaded.world.clone()
+    world.gateways = gateways
+    k.boundary = boundary
+    k.boundary_fault = fault
+    k.files = loaded.files.clone()
+    k.faults = loaded.faults.clone()
+    if k.worlds.is_empty() { k.worlds.push(move world) } else { k.worlds[0] = move world }
+    k.is_loaded = true
+    use_worlds(mut k)
+}
+
+/// Makes the table again, and tells what changed in it.
+priv fn use_worlds(mut k: Known) needs { Hub, Log, std.sys.Clock } {
+    let table = build_table(k.boundary, k.worlds)
+    for v in table.verdicts {
+        let before = k.table.verdicts.find_index({ o => o.source == v.source && o.tls == v.tls && o.route == v.route && o.parent == v.parent })
+        if before is .Some(i) && k.table.verdicts[i].accepted == v.accepted && k.table.verdicts[i].hosts == v.hosts { continue }
+        log_event(Event { event: if v.accepted == "Accepted" { "route served" } else { "route not served" }, about: "${v.route.space}/${v.route.name}", code: if v.accepted == "OutsideBoundary" { "OUTSIDE_BOUNDARY" } else if v.accepted == "Accepted" { "" } else { "ROUTE_REFUSED" }, cause: if v.accepted == "Accepted" { "" } else { v.accepted.clone() } })
+    }
+    Hub.use_table(table, k.boundary)
+    k.table = table
+}
+
+/// Puts the cluster beside the files. When a list cannot be read, everything stays as it was.
+priv fn add_cluster(mut k: Known, lists: Vec<ClusterList>) fails { Damaged } {
+    let given = give_addresses(k.given, k.pool, cluster_world(lists, [])?)
+    let world = cluster_world(lists, given)?
+    // Without files yet, their place must still come first.
+    if k.worlds.is_empty() { k.worlds.push(World { source: .Files }) }
+    if k.worlds.len() < 2 { k.worlds.push(move world) } else { k.worlds[1] = move world }
+    k.given = given
+    k.cluster = lists.clone()
+}
+
+priv fn use_lists(folders: Folders, mut k: Known, lists: Vec<ClusterList>) needs { Hub, Log, std.sys.Fs, std.sys.Clock } fails { Damaged } {
+    if lists == k.cluster || read_pause(folders.data).is_some() { return }
+    add_cluster(mut k, lists)?
+    try { save_cluster(folders, lists)? } catch { std.sys.IoError { path, .. } => log_event(Event { event: "routes not saved", about: path.clone(), code: "STORE_FAILED" }) }
+    use_worlds(mut k)
+}
+
+/// Looks for changed files until the program stops.
+priv fn watch_files() needs { Keeper, Certificates, Hub, Log, std.sys.Fs, std.sys.Clock } {
+    while !std.tasks.scope_cancelled() {
+        std.sys.Clock.sleep(std.time.millis(2000))
+        Keeper.refresh()
+        look_at_server()
+    }
+}
+
+/// Looks for new certificates and new addresses of this server.
+priv fn look_at_server() needs { Certificates, Hub, Log, std.sys.Fs, std.sys.Clock } {
+    Certificates.refresh_certificates()
+    Hub.set_own(local_addresses(std.sys.Fs.read_text("/proc/net/fib_trie") ?? ""))
+    let public = on_the_internet()
+    if Hub.set_public(public) && public { log_event(Event { event: "HTTPS is off", about: "this server", code: "HTTPS_NOT_SAFE", cause: "This server has a public address, and the encryption is not audited" }) }
+}
+
+/// Finds the addresses of services with a name, and tries services that did not answer.
+priv fn watch_services() needs { Hub, Gate, std.sys.Dns, std.sys.Net, std.sys.Clock } {
+    let next_names: u64 = 0
+    let known: Vec<str> = []
+    while !std.tasks.scope_cancelled() {
+        let names = Hub.outside_names()
+        if std.sys.Clock.now() >= next_names || names != known {
+            for name in names {
+                // While a name cannot be looked up, its last addresses stay in use.
+                if (try std.sys.Dns.resolve(name)).ok() is .Some(found) { Hub.set_addresses(name, found) }
+            }
+            known = names
+            next_names = std.sys.Clock.now() + 30_000_000_000
+        }
+        for text in Hub.silent() {
+            let at = std.sys.SocketAddr.parse(text) catch { std.Malformed { .. } => continue }
+            Gate.heard(at, answers_at(at))
+        }
+        std.sys.Clock.sleep(std.time.millis(3000))
+    }
+}
+
+/// Whether something takes connections at this address.
+priv fn answers_at(at: std.sys.SocketAddr) -> bool needs { std.sys.Net } {
+    let tried = try std.sys.Net.connect(at, .Some(std.os.Timespec { sec: 2, nsec: 0 }))
+    match move tried {
+        .Ok(fd) => {
+            std.sys.Net.close_quiet(move fd)
+            true
+        }
+        .Err(_) => false,
+    }
+}
