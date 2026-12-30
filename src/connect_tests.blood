@@ -57,3 +57,15 @@ test "uninstall leaves the account alone that came with a configuration, and for
         assert answer.changed && !calls().contains("kubectl") && !std.sys.Fs.exists("$DATA/$CLUSTER_FILE")?
     }
 }
+
+test "connect reads only real files, and no more than 1 MB of one" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/k/folder")?
+        std.sys.write_text("/k/large", std.text.join(Vec.filled<str>(MAX_ROUTE_FILE + 1, "a"), ""))?
+        for file in ["/k/folder", "/k/large", "/k/missing"] {
+            let text: Option<str> = try read_regular(file)
+            assert text.is_none()
+        }
+        assert refusal_of(kube_config("server: 'https://a:6443', certificate-authority: large", "token: secret-token")).contains("cannot be read")
+    }
+}

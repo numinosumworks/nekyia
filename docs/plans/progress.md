@@ -76,6 +76,7 @@ The list from [the design](../design.md). A box is ticked only after the command
 | A name that has a route in a file belongs to that file, on every port and path. A pattern such as `*.home.example` in a file keeps every name that it stands for, also when Nekyia cannot serve the route. The owner decided the part about patterns on 2026-12-29 | Otherwise anyone who can add a route in the cluster could take requests from the owner's own route |
 | The routes of one namespace can have 4096 names and matches together, and all of the cluster 20480. Older routes go first | Keeps memory limited, and one user of the cluster cannot take the room of the others. The rest is refused, with the reason in the status |
 | `restore` shows which names the backup allows, and refuses links and a backup that changed after the preview | A backup lies in a place that others may be able to change |
+| An upgrade, rollback, restore or backup stops when the data folder holds a file that does not belong to the user `nekyia` | Everything in that folder belongs to the service, so such a file is a sign that something is wrong |
 | When an upgrade is cut off, the version before stays, and `rollback` goes back to it | Nobody checked the new one yet |
 | Nekyia does not announce new versions yet | That needs downloads, which come later |
 | An encrypted connection for an unknown name just closes, without an alert | The official Gateway API tests ask for it |
@@ -85,7 +86,7 @@ The list from [the design](../design.md). A box is ticked only after the command
 
 ## Agreement between the works (L8)
 
-The owner approved [the agreement](https://github.com/numinosumworks/.github/blob/docs/works-together/blood/compatibility.md) on 2026-12-29. It was compared with everything here that concerns Nekyia.
+The owner approved [the agreement](https://github.com/numinosumworks/.github/blob/main/blood/compatibility.md) on 2026-12-29. It was compared with everything here that concerns Nekyia.
 
 | Part | What was different | Now | Test |
 |---|---|---|---|
@@ -107,5 +108,5 @@ No difference was found in places, ports, commands, codes, previews, the socket,
 ## Next
 
 1. All six workflows must pass on the newest commit. On `219b9e0`, `check`, `cluster`, `conformance`, `install` and `proof` passed. `traffic` takes about an hour. A push does not cancel a running one, but the new run waits for it, and a newer push replaces the one that waits.
-2. No second agent has finished looking at the fourth round of repairs and at the changes for the agreement yet. [The review](../reviews/cluster-and-install.md) says what changed.
+2. A second agent looked at the fourth round of repairs and at the changes for the agreement on 2026-12-29, and found one serious fault and five small ones (48 to 53 in [the review](../reviews/cluster-and-install.md)). All six are repaired, each with a test. Nobody else has checked this fifth round of repairs yet.
 3. [The benchmark](../benchmark.md) runs on GitHub when `tools/benchmark.py` or its workflow changes. Copy new numbers into the document by hand.

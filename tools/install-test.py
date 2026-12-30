@@ -255,7 +255,11 @@ check("a restart keeps the stop, and the traffic", wait(lambda: get() == (200, "
 nekyia("resume")
 
 check("the owner takes a name away", confirmed("disallow", "old.example").get("changed"))
+# As if the folder were older than the group for keys.
+shutil.chown(KEYS, "root", "nekyia")
+os.chmod(KEYS, 0o2750)
 answer = confirmed("rollback")
+check("a change of the program gives the keys folder back to its group", run("stat", "-c", "%U %G %a", KEYS).stdout.strip() == "root nekyia-keys 2750", run("stat", "-c", "%U %G %a", KEYS).stdout)
 main_pid = run("systemctl", "show", "--property=MainPID", "--value", "nekyia").stdout.strip()
 check("after an upgrade and a rollback, an agent still cannot read a key, and Nekyia can", agent_reads_keys() == [] and len(nekyia("status")["certificates"]) == 2, (agent_reads_keys(), nekyia("status")))
 check("rollback goes back to the version before", answer.get("changed") and version() == "0.1.0" and get() == (200, "hello"), answer)
@@ -270,6 +274,12 @@ check("the agent cannot change that log", run("sh", "-c", "echo x >> /var/log/ne
 # Backup and restore.
 place = os.path.join(RELEASES, "backups")
 os.makedirs(place, exist_ok=True)
+other = "/var/lib/nekyia/routes/other"
+open(other, "w").close()
+for answer in (nekyia("backup", place), confirmed("rollback")):
+    check("a file of another user in the data stops a copy", answer.get("ok") is False and other in answer.get("cause", ""), answer)
+check("nothing changed then", version() == "0.2.0" and get() == (200, "hello") and os.listdir(place) == [], os.listdir(place))
+os.remove(other)
 answer = nekyia("backup", place)
 saved = answer.get("effects", {}).get("target", "")
 check("a backup is one folder", answer.get("changed") and os.path.isfile(saved + "/data/gateway.yaml"), answer)

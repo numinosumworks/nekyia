@@ -225,3 +225,51 @@ test "once every name and route file is back, the next change forgets the old co
         assert !std.sys.Fs.exists(UNFINISHED)?
     }
 }
+
+/// Like `Machine([])`, but in every copy of the data folder there is a file of another user, and
+/// somebody is in the group for keys.
+layer Foreign(): std.sys.Process needs { std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let words: Vec<str> = [cmd.program.clone()]
+        for a in cmd.args { words.push(a.clone()) }
+        let line = std.text.join(words, " ")
+        let said = if words[0] == "find" { "${words[1]}/routes/other\n" } else if line == "getent group $KEYS_GROUP" { "$KEYS_GROUP:x:990:agent\n" } else { play(line, words)? ?? "" }
+        std.sys.Output { status: .Code { code: 0 }, stdout: said, stderr: "", timed_out: false, elapsed_ms: 0 }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "/tmp/nekyia" }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } {}
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+test "a copy of the data that holds a file of another user is not used" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, Foreign() } {
+        at_home()?
+        backup_with("0.1.0")?
+        for answer in [said_by() { => try backup_state("/backups") }?, twice() { c => try rollback_program(c) }?, twice() { c => try restore_state("/backups/one", c) }?] {
+            assert !answer.ok && answer.cause.contains("$DATA/routes/other")
+        }
+        assert std.sys.Fs.list("/backups")?.len() == 1
+        assert has_home(DATA) && copies_before().all({ f => !(std.sys.Fs.exists("$f/data") ?? true) }) && !std.sys.Fs.exists(UNFINISHED)?
+    }
+}
+
+test "every change of the program closes the folder with the keys, and says who else can read them" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, Machine([]) } {
+        at_home()?
+        let _ = twice() { c => try rollback_program(c) }?
+        let closed = calls().find("install -d -m 2750 -o root -g $KEYS_GROUP $KEYS")?
+        assert closed < calls().find("systemctl restart nekyia")?
+        assert key_reader_lines().is_empty()
+        provide { Foreign() } { assert std.text.join(key_reader_lines(), "").contains("agent") }
+    }
+}
+
+test "the refusal of a link in an own copy says how to remove it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, Machine([]) } {
+        cut_off_without_names()?
+        std.sys.Fs.symlink("/etc/hostname", "$STATE_BEFORE/data/other.json")?
+        assert said_by() { => try restore_state(STATE_BEFORE, "") }?.cause.contains("sudo rm $STATE_BEFORE/data/other.json")
+    }
+}

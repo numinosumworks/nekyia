@@ -246,7 +246,7 @@ fn access_in(text: str, folder: str) -> ClusterAccess needs { std.sys.Fs } fails
     let ca: str = if coded != "" {
         try { std.text.from_utf8(std.enc.base64_decode_vec(coded, .Standard)?)? } catch { std.Malformed { .. } => fail Unfit { why: "the certificate of the authority is damaged" } }
     } else {
-        std.sys.Fs.read_text(if file.starts_with("/") { file } else { "$folder/$file" }) catch { std.sys.IoError { .. } | std.Malformed { .. } => fail Unfit { why: "the file with the certificate of the authority cannot be read" } }
+        read_regular(if file.starts_with("/") { file } else { "$folder/$file" }) catch { std.sys.IoError { .. } | std.Malformed { .. } => fail Unfit { why: "the file with the certificate of the authority cannot be read" } }
     }
     let server = text_at(doc, cluster, "server")
     if server.ends_with("/") { server = server[..server.len() - 1].clone() }
@@ -258,10 +258,13 @@ fn access_in(text: str, folder: str) -> ClusterAccess needs { std.sys.Fs } fails
     access
 }
 
+/// Reads a file with a limit. A device or a pipe, which could go on forever, is refused.
+fn read_regular(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_regular_bounded(path, MAX_ROUTE_FILE)?.to_str()? }
+
 fn read_kube_config(file: str) -> ClusterAccess needs { std.sys.Fs } fails { Refused } {
     try {
         if std.sys.Fs.stat(file)?.len > MAX_ROUTE_FILE { fail Unfit { why: "it is larger than 1 MB" } }
-        access_in(std.sys.Fs.read_text(file)?, std.path.parent(file) ?? ".")?
+        access_in(read_regular(file)?, std.path.parent(file) ?? ".")?
     } catch {
         Unfit { why, .. } => fail not_usable(file, why),
         std.sys.IoError { .. } | std.Malformed { .. } => fail not_usable(file, "it cannot be read"),
