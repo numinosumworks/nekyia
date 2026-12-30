@@ -108,5 +108,5 @@ No difference was found in places, ports, commands, codes, previews, the socket,
 ## Next
 
 1. All six workflows must pass on the newest commit. On `219b9e0`, `check`, `cluster`, `conformance`, `install` and `proof` passed. `traffic` takes about an hour. A push does not cancel a running one, but the new run waits for it, and a newer push replaces the one that waits.
-2. A second agent looked at the fourth round of repairs and at the changes for the agreement on 2026-12-29, and found one serious fault and five small ones (48 to 53 in [the review](../reviews/cluster-and-install.md)). All six are repaired, each with a test. Nobody else has checked this fifth round of repairs yet.
+2. A second agent looked at the fourth round of repairs and at the changes for the agreement on 2026-12-29, and found one serious fault and five small ones (48 to 53 in [the review](../reviews/cluster-and-install.md)). All six are repaired. On 2026-12-30 the same agent checked these repairs too, and found nothing serious.
 3. [The benchmark](../benchmark.md) runs on GitHub when `tools/benchmark.py` or its workflow changes. Copy new numbers into the document by hand.
