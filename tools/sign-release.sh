@@ -2,6 +2,9 @@
 # Signs every NAME.unsigned in FOLDER that tools/make-release.sh wrote, as NAME.release. It works on
 # Linux and macOS, and needs OpenSSL 3 or newer.
 #
+# Get the files with tools/fetch-release.sh, which checks that they come from `main`. This script
+# cannot see where a file came from.
+#
 # Use: COMMAND_THAT_SHOWS_THE_KEY | tools/sign-release.sh FOLDER
 #
 # The key comes from standard input, so that it is in no file and in no list of commands. It is an
