@@ -15,7 +15,7 @@
   signature …
   ```
 
-- **The public key is part of the program** (`RELEASE_KEY` in `src/release.blood`) and of `install.sh`. Both are empty until the owner makes the real key, and then nothing can be installed. `tools/make-release.sh` refuses a key that does not belong to them. Tests put a throwaway key into a copy of the source.
+- **The public key is part of the program** (`RELEASE_KEY` in `src/release.blood`) and of `install.sh`. The owner made the real key on 2026-12-30. `tools/sign-release.sh` refuses a key that does not belong to them. Tests put a throwaway key into a copy of the source.
 - **`install.sh` checks before it runs anything:** the system, the processor, the signature with `openssl`, and the checksum. Then it starts the checked program with `install`. It can also take a file that is already there: `--file PATH`.
 - **The rest is part of the program:** `install` makes the user and the group `nekyia`, the folders, `/usr/local/bin/nekyia` and `/etc/systemd/system/nekyia.service`. It refuses when another program listens on port 80 or 443, and says who has to run `connect` when Traefik of k3s has them.
 - **The service** runs as the user `nekyia`, with the one right to open ports below 1024. The system keeps the rest of the server read-only for it (BL3), and starts it again after a crash, at most three times an hour.
@@ -30,7 +30,7 @@
 
 1. `src/release.blood`: read and check a release. Tests: another key, another version, a changed byte, a cut file, no key
 2. `src/install.blood`: the commands above
-3. `tools/make-release.sh` and `install.sh`
+3. `tools/make-release.sh`, `tools/sign-release.sh` and `install.sh`
 4. `tools/install-test.py`: everything on a machine with systemd, with a release that is broken on purpose in three ways: it does not start, it does not answer, and it answers but serves nothing
 5. Workflow `install`: GitHub's machines for both processors, with k3s, and containers with Debian 12, Debian 13, Ubuntu 24.04 and Ubuntu 26.04
 

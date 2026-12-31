@@ -1,8 +1,8 @@
 namespace nekyia
 
-/// The public half of the key that signs releases, as 64 hexadecimal digits. It is empty until the
-/// owner makes the real key, and then no release can be installed.
-const RELEASE_KEY: str = ""
+/// The public half of the key that signs releases, as 64 hexadecimal digits. Only the owner has
+/// the other half.
+const RELEASE_KEY: str = "c9bf0830a351dc9afc552be7fac583a35cee71db10a90de3fb3f85303d9370bd"
 
 const RELEASE_HEAD: str = "nekyia release 1"
 /// The largest release that is read. The budget of the program is 20 MB.

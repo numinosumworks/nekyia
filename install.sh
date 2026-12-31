@@ -8,8 +8,8 @@
 set -eu
 export LC_ALL=C
 
-# The public half of the key that signs releases. It is empty until the first release.
-PUBLIC_KEY=''
+# The public half of the key that signs releases.
+PUBLIC_KEY='MCowBQYDK2VwAyEAyb8IMKNR3Jr8VSvn+sWDo1zucdsQqQ3j+z+FMD2TcL0='
 RELEASES=https://github.com/numinosumworks/nekyia/releases/latest/download
 
 fail() {
@@ -18,7 +18,6 @@ fail() {
 }
 
 [ "$(id -u)" = 0 ] || fail "run it as an administrator: sudo sh install.sh"
-[ -n "$PUBLIC_KEY" ] || fail "there is no release yet"
 [ "$(uname -s)" = Linux ] && [ -d /run/systemd/system ] || fail "it needs Linux with systemd"
 for program in openssl sha256sum; do command -v "$program" > /dev/null || fail "$program is missing: apt install openssl coreutils"; done
 case "$(. /etc/os-release && echo "$ID $VERSION_ID")" in
@@ -64,6 +63,7 @@ openssl pkeyutl -verify -pubin -inkey "$work/key" -rawin -in "$work/text" -sigfi
 tail -n +7 "$work/release" > "$work/nekyia"
 [ "sha256 $(sha256sum "$work/nekyia" | cut -d ' ' -f 1)" = "$(sed -n 5p "$work/text")" ] || fail "the program in the release is damaged"
 
+echo "This is Nekyia $(sed -n '2s/^version //p' "$work/text"), and its signature is right"
 chmod 0755 "$work/nekyia"
 "$work/nekyia" version > /dev/null || fail "the program does not run on this processor"
 "$work/nekyia" install

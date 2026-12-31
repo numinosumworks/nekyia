@@ -17,7 +17,7 @@ make() {
     copy="$work/$1"
     mkdir -p "$copy/tools" "$folder/$1"
     cp -r src install.sh package.blood package.lock "$copy/"
-    cp tools/make-release.sh "$copy/tools/"
+    cp tools/make-release.sh tools/sign-release.sh "$copy/tools/"
     sed -i "s|^const RELEASE_KEY: str = .*|const RELEASE_KEY: str = \"$public\"|" "$copy/src/release.blood"
     sed -i "s|^PUBLIC_KEY=.*|PUBLIC_KEY='$line'|" "$copy/install.sh"
     sed -i "s|^const VERSION: str = .*|const VERSION: str = \"$2\"|" "$copy/src/main.blood"
@@ -26,8 +26,9 @@ make() {
         sed -i "$4" "$copy/src/$3"
         if cmp -s "$copy/src/$3" "$work/before"; then echo "the change for $1 does not fit any more" >&2; exit 1; fi
     fi
-    (cd "$copy" && blood pkg fetch > /dev/null && tools/make-release.sh "$work/key" "$folder/$1")
+    (cd "$copy" && blood pkg fetch > /dev/null && tools/make-release.sh "$folder/$1" && tools/sign-release.sh "$folder/$1" --part < "$work/key")
     mv "$folder/$1"/*.release "$folder/$1.release"
+    rm "$folder/$1"/*.unsigned
     rmdir "$folder/$1"
     cp "$copy/install.sh" "$folder/install.sh"
 }
